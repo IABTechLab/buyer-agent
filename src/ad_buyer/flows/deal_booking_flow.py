@@ -294,6 +294,15 @@ class DealBookingFlow(Flow[BookingState]):
         except (sqlite3.Error, OSError, ValueError, AttributeError):
             logger.exception("Failed to persist booking for deal %s", deal_id)
 
+    def _persist_booking_terms(self, deal_id: str, **terms: Any) -> None:
+        """Best-effort fill the deal row with the seller-confirmed terms."""
+        if self._store is None:
+            return
+        try:
+            self._store.record_booking_terms(deal_id, **terms)
+        except (sqlite3.Error, OSError, ValueError, AttributeError):
+            logger.exception("Failed to persist booking terms for deal %s", deal_id)
+
     def _persist_deal_status(self, deal_id: str, new_status: str) -> None:
         """Best-effort update deal status in the store.
 
@@ -999,12 +1008,20 @@ class DealBookingFlow(Flow[BookingState]):
         if self._store is not None:
             for rec in self.state.pending_approvals:
                 try:
+                    # The seller isn't known until booking (the orchestrator
+                    # picks it), so seller_url stays empty here and is
+                    # filled from the seller that confirms the deal.
+                    # ``publisher`` is the LLM's free-text label, not a URL.
+                    brief = self.state.campaign_brief or {}
                     deal_id = self._store.save_deal(
-                        seller_url=getattr(rec, "publisher", ""),
+                        seller_url="",
                         product_id=rec.product_id,
                         product_name=rec.product_name,
                         deal_type="PD",
                         status="awaiting_approval",
+                        impressions=rec.impressions or None,
+                        flight_start=brief.get("start_date") or None,
+                        flight_end=brief.get("end_date") or None,
                     )
                     # Stash the store deal_id on the recommendation for
                     # later use when booking
@@ -1176,6 +1193,14 @@ class DealBookingFlow(Flow[BookingState]):
 
             if store_deal_id:
                 self._persist_booking(store_deal_id, booked)
+                self._persist_booking_terms(
+                    store_deal_id,
+                    seller_url="meta",
+                    seller_deal_id=campaign_id,
+                    seller_id="meta",
+                    price=booked.cpm,
+                    impressions=rec.impressions,
+                )
                 self._persist_deal_status(store_deal_id, "booked")
 
             emit_event_sync(
@@ -1230,6 +1255,11 @@ class DealBookingFlow(Flow[BookingState]):
                 for qr in result.quote_results
                 if qr.quote is not None
             }
+            quote_seller_urls = {
+                qr.quote.quote_id: qr.seller_url
+                for qr in result.quote_results
+                if qr.quote is not None
+            }
             for deal in booked_deals:
                 # Confirmed terms from the seller's 201 DealResponse take
                 # precedence over the researched estimates.
@@ -1260,6 +1290,18 @@ class DealBookingFlow(Flow[BookingState]):
                 # Persist booking record and update deal status
                 if store_deal_id:
                     self._persist_booking(store_deal_id, booked)
+                    self._persist_booking_terms(
+                        store_deal_id,
+                        seller_url=quote_seller_urls.get(deal.quote_id or ""),
+                        seller_deal_id=deal.deal_id,
+                        seller_id=booked.seller_id,
+                        deal_type=deal.deal_type,
+                        price=final_cpm,
+                        original_price=deal.pricing.base_cpm,
+                        impressions=impressions,
+                        flight_start=deal.terms.flight_start,
+                        flight_end=deal.terms.flight_end,
+                    )
                     self._persist_deal_status(store_deal_id, "booked")
 
                 # Emit deal.booked event keyed by the seller-issued deal id

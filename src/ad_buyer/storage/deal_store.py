@@ -527,6 +527,48 @@ class DealStore:
             rows = cursor.fetchall()
         return [dict(r) for r in rows]
 
+    # Columns a confirmed booking may fill in on an existing deal row.
+    _BOOKING_TERM_COLUMNS = (
+        "seller_url",
+        "seller_deal_id",
+        "seller_id",
+        "deal_type",
+        "price",
+        "original_price",
+        "impressions",
+        "flight_start",
+        "flight_end",
+    )
+
+    def record_booking_terms(self, deal_id: str, **terms: Any) -> bool:
+        """Fill in a deal row with the seller-confirmed booking terms.
+
+        Only the columns in ``_BOOKING_TERM_COLUMNS`` are accepted; ``None``
+        values are skipped so a partial confirmation never blanks a field.
+        The status is left alone (use :meth:`update_deal_status`).
+
+        Returns:
+            True if the deal row was updated, False if it was not found or
+            there was nothing to write.
+
+        Raises:
+            ValueError: On a column outside ``_BOOKING_TERM_COLUMNS``.
+        """
+        unknown = set(terms) - set(self._BOOKING_TERM_COLUMNS)
+        if unknown:
+            raise ValueError(f"Not a booking-term column: {sorted(unknown)}")
+        updates = {k: v for k, v in terms.items() if v is not None}
+        if not updates:
+            return False
+        assignments = ", ".join(f"{col} = ?" for col in updates)
+        with self._lock:
+            cursor = self._conn.execute(
+                f"UPDATE deals SET {assignments}, updated_at = ? WHERE id = ?",
+                [*updates.values(), _now_iso(), deal_id],
+            )
+            self._conn.commit()
+        return cursor.rowcount > 0
+
     def update_deal_status(
         self,
         deal_id: str,
