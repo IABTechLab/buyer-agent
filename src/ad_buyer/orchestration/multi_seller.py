@@ -103,6 +103,16 @@ def _failure_reason(
 # rejection path in `select_and_book` to detect the structured rejection.
 _AUDIENCE_PLAN_UNSUPPORTED_CODE = "audience_plan_unsupported"
 
+# Tolerance for float rounding when comparing a deal's cost to the budget.
+_BUDGET_EPSILON = 0.005
+
+
+def _deal_cost(cpm: float | None, impressions: int | None) -> float | None:
+    """Cost of a deal: CPM x impressions / 1000, or None when either is unknown."""
+    if cpm is None or not impressions:
+        return None
+    return round(cpm * impressions / 1000.0, 2)
+
 
 class _SellerIncompatibleForCampaign(Exception):
     """Internal signal: seller cannot fulfill the campaign's audience plan.
@@ -1787,6 +1797,30 @@ class MultiSellerOrchestrator:
                 )
                 continue
 
+            # Cost the deal (CPM x impressions / 1000), not just its minimum
+            # spend: the budget is a hard bound on what is committed.
+            quoted_cost = _deal_cost(nq.raw_cpm, nq.impressions)
+            commitment = max(quoted_cost or 0.0, nq.minimum_spend)
+            if commitment > remaining_budget + _BUDGET_EPSILON:
+                logger.info(
+                    "Skipping quote %s: cost %.2f exceeds remaining budget %.2f",
+                    nq.quote_id,
+                    commitment,
+                    remaining_budget,
+                )
+                failed_bookings.append(
+                    {
+                        "quote_id": nq.quote_id,
+                        "seller_id": nq.seller_id,
+                        "error": (
+                            f"cost {commitment:,.2f} ({nq.impressions or 0:,} impressions at "
+                            f"{nq.raw_cpm} CPM) exceeds remaining budget {remaining_budget:,.2f}"
+                        ),
+                        "error_code": "budget_exceeded",
+                    }
+                )
+                continue
+
             seller_url = quote_seller_map.get(nq.quote_id)
             if seller_url is None:
                 logger.warning("No seller URL for quote %s, skipping", nq.quote_id)
@@ -1820,8 +1854,16 @@ class MultiSellerOrchestrator:
                 if deg_log:
                     degradation_logs[nq.quote_id] = deg_log
 
-                # Track spend
-                deal_spend = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                # Track spend from the seller's confirmed terms; fall back to
+                # the quote's, then to the minimum spend.
+                booked_cost = _deal_cost(
+                    deal.pricing.final_cpm,
+                    deal.terms.impressions or nq.impressions,
+                )
+                deal_spend = max(
+                    booked_cost if booked_cost is not None else (quoted_cost or 0.0),
+                    nq.minimum_spend if nq.minimum_spend > 0 else 0.0,
+                )
                 total_spend += deal_spend
                 remaining_budget -= deal_spend
 
