@@ -1246,8 +1246,15 @@ class MultiSellerOrchestrator:
     # Stage 3.5: Negotiate above-ceiling quotes within the band
     # ------------------------------------------------------------------
 
-    def _get_negotiation_client(self) -> Any:
-        """Return the negotiation client, constructing the default lazily.
+    def _get_negotiation_client(self, seller_url: str | None = None) -> Any:
+        """Return the negotiation client for *seller_url*.
+
+        An injected ``negotiation_client`` is returned as-is. Otherwise a
+        client is built per seller with that seller's stored API key (the
+        same ``ApiKeyStore`` lookup ``_client_for_booking`` uses), so the
+        proposal open and every negotiation message carry the buyer's
+        credential: the seller prices the negotiation at the key's tier and
+        ties it to the buyer that owns the quote.
 
         The default client is bounded by the DEDICATED negotiation timeout
         (``NegotiationConfig.timeout_seconds``), NOT the quote timeout:
@@ -1255,13 +1262,23 @@ class MultiSellerOrchestrator:
         the proposal open with a synchronous LLM crew measured at ~646 s
         live.
         """
-        if self._negotiation_client is None:
-            from ..negotiation.client import NegotiationClient
+        if self._negotiation_client is not None:
+            return self._negotiation_client
 
-            self._negotiation_client = NegotiationClient(
-                timeout=self._negotiation_config.timeout_seconds
+        from ..negotiation.client import NegotiationClient
+
+        api_key = self._key_store.get_key(seller_url) if seller_url else None
+        if seller_url and api_key is None:
+            logger.info(
+                "No stored API key for seller %s; negotiating without a "
+                "credential. If the seller requires one, this will surface "
+                "as a 401 from the seller.",
+                seller_url,
             )
-        return self._negotiation_client
+        return NegotiationClient(
+            timeout=self._negotiation_config.timeout_seconds,
+            api_key=api_key,
+        )
 
     async def negotiate_above_ceiling(
         self,
@@ -1392,7 +1409,7 @@ class MultiSellerOrchestrator:
             },
         )
 
-        client = self._get_negotiation_client()
+        client = self._get_negotiation_client(seller_url)
 
         # ---- Round 1: proposal-led open at the buyer's target ----
         try:

@@ -775,3 +775,86 @@ class TestMoneyInvariants:
 
         assert result.selection.booked_deals == []
         client.book_deal.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Seller credentials on negotiation calls
+# ---------------------------------------------------------------------------
+
+
+class TestNegotiationSendsSellerKey:
+    """The default negotiation client carries the seller's stored API key.
+
+    Without it the seller sees an anonymous negotiation: it prices the
+    proposal at the public tier, can't tie messages to the buyer that owns
+    the quote, and rejects the call outright once anonymous writes are
+    closed (seller-agent#153).
+    """
+
+    SELLER_A = "http://seller-a.example.com"
+    SELLER_B = "http://seller-b.example.com"
+
+    def _orch(self, tmp_path, keys: dict[str, str]) -> MultiSellerOrchestrator:
+        from ad_buyer.auth.key_store import ApiKeyStore
+
+        store = ApiKeyStore(store_path=tmp_path / "seller_keys.json")
+        for url, key in keys.items():
+            store.add_key(url, key)
+        return MultiSellerOrchestrator(
+            registry_client=AsyncMock(),
+            deals_client_factory=lambda url, **kw: AsyncMock(),
+            event_bus=AsyncMock(),
+            quote_normalizer=QuoteNormalizer(),
+            key_store=store,
+            negotiation_config=NegotiationConfig(timeout_seconds=42.0),
+        )
+
+    def test_client_uses_each_sellers_key(self, tmp_path):
+        orch = self._orch(tmp_path, {self.SELLER_A: "key-a", self.SELLER_B: "key-b"})
+        a = orch._get_negotiation_client(self.SELLER_A)
+        b = orch._get_negotiation_client(self.SELLER_B)
+        assert a._build_headers()["X-API-Key"] == "key-a"
+        assert b._build_headers()["X-API-Key"] == "key-b"
+        assert a._timeout == 42.0
+
+    def test_no_stored_key_sends_no_credential(self, tmp_path):
+        orch = self._orch(tmp_path, {})
+        client = orch._get_negotiation_client(self.SELLER_A)
+        assert "X-API-Key" not in client._build_headers()
+
+    def test_injected_client_is_used_as_is(self, tmp_path, mock_negotiation_client):
+        orch = self._orch(tmp_path, {self.SELLER_A: "key-a"})
+        orch._negotiation_client = mock_negotiation_client
+        assert orch._get_negotiation_client(self.SELLER_A) is mock_negotiation_client
+
+    @pytest.mark.asyncio
+    async def test_proposal_request_carries_the_key(self, tmp_path, monkeypatch):
+        import httpx
+
+        import ad_buyer.negotiation.client as negotiation_client_module
+
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json={"proposal_id": "prop-1", "recommendation": "accept"})
+
+        real_client = httpx.AsyncClient
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = httpx.MockTransport(handler)
+            return real_client(*args, **kwargs)
+
+        monkeypatch.setattr(negotiation_client_module.httpx, "AsyncClient", fake_client)
+
+        orch = self._orch(tmp_path, {self.SELLER_A: "key-a"})
+        await orch._get_negotiation_client(self.SELLER_A).submit_proposal(
+            seller_url=self.SELLER_A,
+            product_id="prod-1",
+            deal_type="PD",
+            price=10.0,
+            impressions=100_000,
+            start_date="2027-01-01",
+            end_date="2027-01-31",
+        )
+        assert seen and seen[0].headers["X-API-Key"] == "key-a"
