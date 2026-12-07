@@ -654,3 +654,170 @@ class TestProductionWiring:
         deal_params = orchestrator.orchestrate.call_args.kwargs["deal_params"]
         assert deal_params.product_name == "Premium Display"
         assert deal_params.channel == "display"  # branding -> display (discovery vocab)
+
+
+# ---------------------------------------------------------------------------
+# A substitute product is quoted but never booked without approval
+# ---------------------------------------------------------------------------
+
+
+def _deal(quote_id: str, product_id: str, final_cpm: float = 8.0):
+    from ad_buyer.models.deals import DealResponse
+
+    return DealResponse(
+        deal_id=f"DEAL-{quote_id}",
+        deal_type="PD",
+        status="booked",
+        quote_id=quote_id,
+        product=ProductInfo(product_id=product_id, name="x"),
+        pricing=PricingInfo(base_cpm=final_cpm, final_cpm=final_cpm),
+        terms=TermsInfo(impressions=500_000),
+    )
+
+
+async def _orchestrate(orch, deal_params):
+    from ad_buyer.orchestration.multi_seller import InventoryRequirements
+
+    return await orch.orchestrate(
+        inventory_requirements=InventoryRequirements(
+            media_type="display", deal_types=["PD"], max_cpm=None
+        ),
+        deal_params=deal_params,
+        budget=100_000.0,
+        max_deals=1,
+    )
+
+
+class TestSubstituteRequiresApproval:
+    """The approved product, or nothing.
+
+    On main the orchestrator booked whatever cross-seller resolution picked:
+    a line approved for "Homepage Takeover" was booked on a seller lacking it
+    as the cheapest display product, "Standard Display - ROS".
+    """
+
+    def _setup(self, deals_factory, bus, catalogs, quotes):
+        orch = _make_orchestrator(deals_factory, bus, _catalog_factory(catalogs))
+        orch._registry.discover_sellers = AsyncMock(
+            return_value=[_seller_card(f"seller-{u}", u) for u in catalogs]
+        )
+        for url, (quote, deal) in quotes.items():
+            client = deals_factory(url)
+            client.request_quote.return_value = quote
+            client.book_deal.return_value = deal
+        return orch
+
+    @pytest.mark.asyncio
+    async def test_channel_substitute_is_held_for_approval(
+        self, mock_deals_client_factory, mock_event_bus
+    ):
+        catalogs = {SELLER_B_URL: [_catalog_product(product_id="prod-ros", name="Standard ROS")]}
+        quote = _quote(quote_id="q-b", seller_id="seller-b", product_id="prod-ros")
+        orch = self._setup(
+            mock_deals_client_factory,
+            mock_event_bus,
+            catalogs,
+            {SELLER_B_URL: (quote, _deal("q-b", "prod-ros"))},
+        )
+
+        result = await _orchestrate(orch, _deal_params(product_id="prod-hp", product_name="HP"))
+
+        assert result.selection.booked_deals == []
+        mock_deals_client_factory._clients[SELLER_B_URL].book_deal.assert_not_called()
+        [held] = result.selection.failed_bookings
+        assert held["error_code"] == "product_substitution_requires_approval"
+        assert held["approved_product_id"] == "prod-hp"
+        assert held["substitute_product_id"] == "prod-ros"
+        assert held["substitute_product_name"] == "Premium Display"
+        # The substitute is still visible to the caller.
+        assert [q.quote_id for q in result.ranked_quotes] == ["q-b"]
+
+    @pytest.mark.asyncio
+    async def test_name_match_on_another_seller_is_held(
+        self, mock_deals_client_factory, mock_event_bus
+    ):
+        catalogs = {SELLER_B_URL: [_catalog_product(product_id="b-prem", name="Premium Display")]}
+        quote = _quote(quote_id="q-b", seller_id="seller-b", product_id="b-prem")
+        orch = self._setup(
+            mock_deals_client_factory,
+            mock_event_bus,
+            catalogs,
+            {SELLER_B_URL: (quote, _deal("q-b", "b-prem"))},
+        )
+
+        result = await _orchestrate(orch, _deal_params(product_id="prod-a"))
+
+        assert result.selection.booked_deals == []
+        assert result.selection.failed_bookings[0]["substitute_product_id"] == "b-prem"
+
+    @pytest.mark.asyncio
+    async def test_approved_product_books_and_substitute_does_not(
+        self, mock_deals_client_factory, mock_event_bus
+    ):
+        # Seller A carries the approved product at $9; seller B only a cheaper substitute at $5.
+        catalogs = {
+            SELLER_A_URL: [_catalog_product(product_id="prod-a", name="Premium Display")],
+            SELLER_B_URL: [_catalog_product(product_id="prod-cheap", name="Remnant")],
+        }
+        orch = self._setup(
+            mock_deals_client_factory,
+            mock_event_bus,
+            catalogs,
+            {
+                SELLER_A_URL: (
+                    _quote(
+                        quote_id="q-a", seller_id="seller-a", product_id="prod-a", final_cpm=9.0
+                    ),
+                    _deal("q-a", "prod-a", 9.0),
+                ),
+                SELLER_B_URL: (
+                    _quote(
+                        quote_id="q-b", seller_id="seller-b", product_id="prod-cheap", final_cpm=5.0
+                    ),
+                    _deal("q-b", "prod-cheap", 5.0),
+                ),
+            },
+        )
+
+        result = await _orchestrate(orch, _deal_params(product_id="prod-a", product_name="Nope"))
+
+        assert [d.deal_id for d in result.selection.booked_deals] == ["DEAL-q-a"]
+        mock_deals_client_factory._clients[SELLER_B_URL].book_deal.assert_not_called()
+        assert result.selection.failed_bookings[0]["quote_id"] == "q-b"
+
+    @pytest.mark.asyncio
+    async def test_opt_in_allows_substitution(self, mock_deals_client_factory, mock_event_bus):
+        catalogs = {SELLER_B_URL: [_catalog_product(product_id="prod-ros", name="Standard ROS")]}
+        quote = _quote(quote_id="q-b", seller_id="seller-b", product_id="prod-ros")
+        orch = self._setup(
+            mock_deals_client_factory,
+            mock_event_bus,
+            catalogs,
+            {SELLER_B_URL: (quote, _deal("q-b", "prod-ros"))},
+        )
+        params = _deal_params(product_id="prod-hp", product_name="HP")
+        params.allow_product_substitution = True
+
+        result = await _orchestrate(orch, params)
+
+        assert [d.deal_id for d in result.selection.booked_deals] == ["DEAL-q-b"]
+
+    @pytest.mark.asyncio
+    async def test_without_resolution_nothing_is_held(
+        self, mock_deals_client_factory, mock_event_bus
+    ):
+        # Legacy passthrough (no catalog factory): the seller is asked for
+        # the approved id itself, so its quote is bookable whatever it echoes.
+        orch = _make_orchestrator(mock_deals_client_factory, mock_event_bus)
+        orch._registry.discover_sellers = AsyncMock(
+            return_value=[_seller_card("seller-b", SELLER_B_URL)]
+        )
+        client = mock_deals_client_factory(SELLER_B_URL)
+        client.request_quote.return_value = _quote(
+            quote_id="q-b", seller_id="seller-b", product_id="prod-a-001"
+        )
+        client.book_deal.return_value = _deal("q-b", "prod-a-001")
+
+        result = await _orchestrate(orch, _deal_params(product_id="prod-a"))
+
+        assert len(result.selection.booked_deals) == 1

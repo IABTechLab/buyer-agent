@@ -327,6 +327,13 @@ class DealParams:
             enum in ``media_type``). Used by cross-seller product
             resolution's channel/ad-format fallback. When None,
             resolution falls back to ``media_type``.
+        allow_product_substitution: When False (the default), a quote for
+            a product other than ``product_id`` -- an equivalent found by
+            name or channel on a seller whose catalog lacks the approved
+            product -- is quoted and ranked but NOT booked: it is reported
+            in ``failed_bookings`` as ``product_substitution_requires_approval``
+            so the substitute can be re-approved. Set True only when the
+            caller has approved substitution.
     """
 
     product_id: str
@@ -339,6 +346,7 @@ class DealParams:
     audience_plan: AudiencePlan | None = None
     product_name: str | None = None
     channel: str | None = None
+    allow_product_substitution: bool = False
 
 
 @dataclass
@@ -354,6 +362,10 @@ class SellerQuoteResult:
         quote: The QuoteResponse if successful, None on failure.
         deal_type: The deal type that was requested.
         error: Error message if the request failed, None on success.
+        requested_product_id: The product the buyer asked THIS seller to
+            quote after cross-seller product resolution. Differs from the
+            approved ``DealParams.product_id`` when resolution substituted
+            an equivalent product. None when resolution did not run.
     """
 
     seller_id: str
@@ -361,6 +373,7 @@ class SellerQuoteResult:
     quote: QuoteResponse | None
     deal_type: str
     error: str | None
+    requested_product_id: str | None = None
 
 
 @dataclass
@@ -1058,6 +1071,7 @@ class MultiSellerOrchestrator:
             # recommended product onto THIS seller's catalog before quoting.
             # Without a catalog client factory, legacy passthrough applies.
             product_id = deal_params.product_id
+            resolved_for_seller: str | None = None
             if self._catalog_client_factory is not None:
                 (
                     resolved_id,
@@ -1100,6 +1114,7 @@ class MultiSellerOrchestrator:
                         outcome,
                     )
                 product_id = resolved_id
+                resolved_for_seller = resolved_id
 
             try:
                 client = self._client_for_booking(seller_url)
@@ -1139,6 +1154,7 @@ class MultiSellerOrchestrator:
                     quote=quote,
                     deal_type=deal_params.deal_type,
                     error=None,
+                    requested_product_id=resolved_for_seller,
                 )
 
             except TimeoutError:
@@ -2192,6 +2208,70 @@ class MultiSellerOrchestrator:
     # End-to-end orchestration
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _hold_back_substitutes(
+        ranked: list[NormalizedQuote],
+        quote_results: list[SellerQuoteResult],
+        deal_params: DealParams,
+    ) -> tuple[list[NormalizedQuote], list[dict[str, Any]]]:
+        """Split ranked quotes into bookable ones and unapproved substitutes.
+
+        A seller is substituted when cross-seller product resolution asked
+        it to quote a product other than the approved
+        ``deal_params.product_id`` (matched by name or channel because its
+        catalog lacks the approved product). Every quote from that seller,
+        including a negotiated re-quote, is held back and returned as a
+        ``failed_bookings`` record describing the substitute, so a human can
+        approve it explicitly. With ``allow_product_substitution`` (or when
+        resolution did not run) everything stays bookable.
+        """
+        if deal_params.allow_product_substitution:
+            return ranked, []
+        substituted: dict[str, str] = {
+            qr.seller_url: qr.requested_product_id
+            for qr in quote_results
+            if qr.requested_product_id is not None
+            and qr.requested_product_id != deal_params.product_id
+        }
+        if not substituted:
+            return ranked, []
+        by_quote: dict[str, SellerQuoteResult] = {
+            qr.quote.quote_id: qr for qr in quote_results if qr.quote is not None
+        }
+        bookable: list[NormalizedQuote] = []
+        held: list[dict[str, Any]] = []
+        for nq in ranked:
+            qr = by_quote.get(nq.quote_id)
+            substitute = substituted.get(qr.seller_url) if qr is not None else None
+            if qr is None or substitute is None:
+                bookable.append(nq)
+                continue
+            name = qr.quote.product.name if qr.quote is not None else None
+            logger.info(
+                "Not booking quote %s: seller %s offered %s instead of the approved %s",
+                nq.quote_id,
+                nq.seller_id,
+                substitute,
+                deal_params.product_id,
+            )
+            held.append(
+                {
+                    "quote_id": nq.quote_id,
+                    "seller_id": nq.seller_id,
+                    "seller_url": qr.seller_url,
+                    "error": (
+                        f"substitute product {substitute!r} ({name}) instead of the "
+                        f"approved {deal_params.product_id!r}; needs approval before booking"
+                    ),
+                    "error_code": "product_substitution_requires_approval",
+                    "approved_product_id": deal_params.product_id,
+                    "substitute_product_id": substitute,
+                    "substitute_product_name": name,
+                    "substitute_cpm": nq.raw_cpm,
+                }
+            )
+        return bookable, held
+
     async def orchestrate(
         self,
         inventory_requirements: InventoryRequirements,
@@ -2281,15 +2361,21 @@ class MultiSellerOrchestrator:
             if qr.quote is not None:
                 quote_seller_map[qr.quote.quote_id] = qr.seller_url
 
+        # A substitute product was never approved: keep it out of booking
+        # and report it so the caller can ask for re-approval.
+        bookable, substitutions = self._hold_back_substitutes(ranked, quote_results, deal_params)
+
         # Stage 4: Select and book
         selection = await self.select_and_book(
-            ranked_quotes=ranked,
+            ranked_quotes=bookable,
             budget=budget,
             count=max_deals,
             quote_seller_map=quote_seller_map,
             audience_plan=deal_params.audience_plan,
             audience_strictness=inventory_requirements.audience_strictness,
         )
+        if substitutions:
+            selection.failed_bookings.extend(substitutions)
 
         # Emit campaign booking completed event
         await self._emit(
