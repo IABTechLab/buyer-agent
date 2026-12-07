@@ -1035,9 +1035,12 @@ class DealBookingFlow(Flow[BookingState]):
             Status of the approval and next steps
         """
         approved_set = set(approved_ids)
+        already_booked = self._booked_product_ids()
 
         for rec in self.state.pending_approvals:
-            if rec.product_id in approved_set:
+            if rec.product_id in approved_set or rec.product_id in already_booked:
+                # A line booked by an earlier approval stays approved, so a
+                # retry naming only the remaining lines doesn't mislabel it.
                 rec.status = "approved"
             else:
                 rec.status = "rejected"
@@ -1046,6 +1049,10 @@ class DealBookingFlow(Flow[BookingState]):
         self.state.updated_at = datetime.now(UTC)
 
         return self._execute_bookings()
+
+    def _booked_product_ids(self) -> set[str]:
+        """Products already booked by an earlier approval of this flow."""
+        return {line.product_id for line in self.state.booked_lines if line.product_id}
 
     def approve_all(self) -> dict[str, Any]:
         """Approve all pending recommendations.
@@ -1104,11 +1111,24 @@ class DealBookingFlow(Flow[BookingState]):
             existing = deduped.get(rec.product_id)
             if existing is None or rec.impressions > existing.impressions:
                 deduped[rec.product_id] = rec
-        approved = list(deduped.values())
+        # Idempotent retry: a line booked by an earlier approval of this
+        # flow is never sent to a seller again.
+        already_booked = self._booked_product_ids()
+        approved = [rec for rec in deduped.values() if rec.product_id not in already_booked]
 
         if not approved:
             self.state.execution_status = ExecutionStatus.COMPLETED
+            if deduped:
+                return {
+                    "status": "success",
+                    "booked": len(self.state.booked_lines),
+                    "booked_now": 0,
+                    "failed": [],
+                    "message": "All approved recommendations are already booked",
+                }
             return {"status": "success", "booked": 0, "message": "No recommendations approved"}
+
+        booked_before = len(self.state.booked_lines)
 
         # Deterministic spend-ceiling guard (EP-0.1): the
         # approved recommendations come from LLM-parsed crew output, so
@@ -1119,6 +1139,9 @@ class DealBookingFlow(Flow[BookingState]):
         # enforced.
         budget = self.state.campaign_brief.get("budget")
         total_cost = sum(rec.cost for rec in approved)
+        if budget is not None and already_booked:
+            # On a retry, lines already booked have used part of the budget.
+            budget = budget - sum(line.cost for line in self.state.booked_lines)
         try:
             enforce_spend_ceiling(total_cost=total_cost, budget=budget)
         except SpendCeilingExceeded as e:
@@ -1279,11 +1302,12 @@ class DealBookingFlow(Flow[BookingState]):
                     },
                 )
 
-        if self.state.booked_lines:
+        booked_now = len(self.state.booked_lines) - booked_before
+        if booked_now > 0:
             self.state.execution_status = ExecutionStatus.COMPLETED
             status = "success"
         else:
-            # Every approved recommendation failed to book.
+            # Every approved recommendation in this run failed to book.
             self.state.execution_status = ExecutionStatus.FAILED
             status = "failed"
         self.state.updated_at = datetime.now(UTC)
@@ -1291,6 +1315,7 @@ class DealBookingFlow(Flow[BookingState]):
         return {
             "status": status,
             "booked": len(self.state.booked_lines),
+            "booked_now": booked_now,
             "failed": failed_bookings,
             "total_impressions": sum(b.impressions for b in self.state.booked_lines),
             "total_cost": sum(b.cost for b in self.state.booked_lines),

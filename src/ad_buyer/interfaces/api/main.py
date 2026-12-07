@@ -344,24 +344,21 @@ async def approve_recommendations(
     """Approve specific recommendations for booking.
 
     Call this endpoint after the job reaches 'awaiting_approval' status.
-    Pass the product IDs you want to approve for booking.
+    Pass the product IDs you want to approve for booking. A job that ended
+    'failed' or 'partially_booked' after an approval can be approved again;
+    lines already booked are not booked twice. While an approval runs the
+    job is 'approving' and further approvals get 409.
     """
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[job_id]
-    if job["status"] != "awaiting_approval":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Job is not awaiting approval. Current status: {job['status']}",
-        )
-
-    # Flow must still be resident for the approval handoff.
-    if not job.get("_flow"):
-        raise HTTPException(
-            status_code=500,
-            detail="Flow state not available. Job may have expired.",
-        )
+    # Check and claim with no await in between: a concurrent or retried
+    # request sees "approving" and gets 409 instead of booking again. A
+    # failed or partially booked approval can be retried.
+    refusal = booking_service.begin_approval(job)
+    if refusal is not None:
+        raise HTTPException(status_code=refusal[0], detail=refusal[1])
 
     return await booking_service.approve(
         job_id,
@@ -382,18 +379,12 @@ async def approve_all_recommendations(
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[job_id]
-    if job["status"] != "awaiting_approval":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Job is not awaiting approval. Current status: {job['status']}",
-        )
-
-    # Flow must still be resident for the approval handoff.
-    if not job.get("_flow"):
-        raise HTTPException(
-            status_code=500,
-            detail="Flow state not available. Job may have expired.",
-        )
+    # Check and claim with no await in between: a concurrent or retried
+    # request sees "approving" and gets 409 instead of booking again. A
+    # failed or partially booked approval can be retried.
+    refusal = booking_service.begin_approval(job)
+    if refusal is not None:
+        raise HTTPException(status_code=refusal[0], detail=refusal[1])
 
     # approve_all() runs sync CrewAI work; the service offloads
     # it to a worker thread so the event loop stays responsive.
