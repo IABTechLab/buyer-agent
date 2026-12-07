@@ -146,6 +146,67 @@ class TestRequestQuotesTool:
 
 
 # ---------------------------------------------------------------------------
+# media_type: chat vocabulary -> shared pricing MediaType on the wire
+# ---------------------------------------------------------------------------
+
+
+class TestChatMediaTypeReachesWireAsSharedEnum:
+    """Quotes and deals validate media_type against digital | ctv | linear_tv.
+
+    The tools default to "display" (and the LLM may pass "display", "video" or
+    "mobile"), which the shared MediaType rejects, so every chat quote failed
+    with "'display' is not a valid MediaType". The wire value is now mapped
+    the way DealBookingFlow maps it; discovery keeps the chat vocabulary.
+    """
+
+    CASES = [
+        (None, "display", "digital"),  # tool default
+        ("display", "display", "digital"),
+        ("video", "video", "digital"),
+        ("Mobile", "Mobile", "digital"),
+        ("ctv", "ctv", "ctv"),
+        ("linear", "linear", "linear_tv"),
+        ("linear_tv", "linear_tv", "linear_tv"),
+        ("audio", "audio", "digital"),
+    ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("given", "channel", "wire"), CASES)
+    async def test_request_quotes(self, mock_orchestrator, given, channel, wire):
+        from ad_buyer.clients.contract_mappers import MediaType
+
+        mock_orchestrator.discover_sellers.return_value = [MagicMock(agent_id="s1")]
+        mock_orchestrator.request_quotes_parallel.return_value = []
+        mock_orchestrator.evaluate_and_rank.return_value = []
+        kwargs = {"media_type": given} if given is not None else {}
+
+        await RequestQuotesTool(orchestrator=mock_orchestrator)._arun(
+            product_id="prod-1", impressions=100_000, **kwargs
+        )
+
+        deal_params = mock_orchestrator.request_quotes_parallel.call_args.args[1]
+        assert deal_params.media_type == wire
+        assert MediaType(deal_params.media_type)  # accepted by the shared enum
+        assert deal_params.channel == channel
+        requirements = mock_orchestrator.discover_sellers.call_args.args[0]
+        assert requirements.media_type == channel
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("given", "channel", "wire"), CASES)
+    async def test_book_deals(self, mock_orchestrator, given, channel, wire):
+        kwargs = {"media_type": given} if given is not None else {}
+
+        await BookDealsTool(orchestrator=mock_orchestrator)._arun(
+            product_id="prod-1", budget=1_000.0, impressions=100_000, **kwargs
+        )
+
+        call = mock_orchestrator.orchestrate.call_args.kwargs
+        assert call["deal_params"].media_type == wire
+        assert call["deal_params"].channel == channel
+        assert call["inventory_requirements"].media_type == channel
+
+
+# ---------------------------------------------------------------------------
 # Configured-sellers registry adapter
 # ---------------------------------------------------------------------------
 

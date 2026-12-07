@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from ...async_utils import run_async
 from ...config.settings import settings
-from ...flows.deal_booking_flow import build_default_orchestrator
+from ...flows.deal_booking_flow import _PRICING_MEDIA_TYPE_MAP, build_default_orchestrator
 from ...llm import build_llm
 from ...orchestration.multi_seller import (
     DealParams,
@@ -150,13 +150,27 @@ def _format_orchestration_result(result: Any) -> str:
     return "\n".join(lines)
 
 
+_MEDIA_TYPE_HELP = (
+    "Media type: display, video, mobile, ctv or linear_tv "
+    "(sent to the seller as digital, ctv or linear_tv)"
+)
+
+
+def _wire_media_type(media_type: str) -> str:
+    """Map a chat media type onto the shared pricing MediaType.
+
+    Discovery speaks inventory vocabulary ("display", "mobile"); quotes and
+    deals validate against the shared enum (digital | ctv | linear_tv). The
+    same mapping DealBookingFlow uses; anything unknown is ``digital``.
+    """
+    return _PRICING_MEDIA_TYPE_MAP.get((media_type or "").strip().lower(), "digital")
+
+
 class RequestQuotesInput(BaseModel):
     """Input for requesting quotes across sellers (no money committed)."""
 
     product_id: str = Field(..., description="Product ID to request quotes for")
-    media_type: str = Field(
-        default="display", description="Media type: ctv, display, audio, native, mobile"
-    )
+    media_type: str = Field(default="display", description=_MEDIA_TYPE_HELP)
     deal_type: str = Field(default="PD", description="Deal type: PG, PD, or PA")
     impressions: int = Field(..., description="Desired impression volume")
     flight_start: str = Field(default="", description="Flight start date (YYYY-MM-DD)")
@@ -202,7 +216,8 @@ class RequestQuotesTool(BaseTool):
             impressions=impressions,
             flight_start=flight_start,
             flight_end=flight_end,
-            media_type=media_type,
+            media_type=_wire_media_type(media_type),
+            channel=media_type,
         )
 
         sellers = await self._orchestrator.discover_sellers(requirements)
@@ -234,9 +249,7 @@ class BookDealsInput(BaseModel):
     product_id: str = Field(..., description="Product ID to book")
     budget: float = Field(..., description="Budget ceiling for this booking (hard bound)")
     impressions: int = Field(..., description="Desired impression volume")
-    media_type: str = Field(
-        default="display", description="Media type: ctv, display, audio, native, mobile"
-    )
+    media_type: str = Field(default="display", description=_MEDIA_TYPE_HELP)
     deal_type: str = Field(default="PD", description="Deal type: PG, PD, or PA")
     flight_start: str = Field(default="", description="Flight start date (YYYY-MM-DD)")
     flight_end: str = Field(default="", description="Flight end date (YYYY-MM-DD)")
@@ -289,7 +302,8 @@ class BookDealsTool(BaseTool):
             flight_start=flight_start,
             flight_end=flight_end,
             target_cpm=max_cpm if max_cpm > 0 else None,
-            media_type=media_type,
+            media_type=_wire_media_type(media_type),
+            channel=media_type,
         )
 
         result = await self._orchestrator.orchestrate(
