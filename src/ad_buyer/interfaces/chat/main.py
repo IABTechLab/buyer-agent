@@ -138,6 +138,16 @@ def _format_orchestration_result(result: Any) -> str:
     else:
         lines.append("No deals were booked.")
 
+    pending = getattr(selection, "pending_approvals", None) or []
+    if pending:
+        lines.append(f"Pending seller approval ({len(pending)}):")
+        for entry in pending:
+            lines.append(
+                f"  - quote {entry.get('quote_id')} | seller {entry.get('seller_id')} | "
+                f"approval {entry.get('approval_id') or 'n/a'}: the seller's operator must "
+                "approve before a Deal ID is issued"
+            )
+
     if selection.failed_bookings:
         lines.append(f"Failed bookings ({len(selection.failed_bookings)}):")
         for failure in selection.failed_bookings:

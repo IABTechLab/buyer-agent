@@ -1211,6 +1211,18 @@ class DealBookingFlow(Flow[BookingState]):
                 continue
 
             booked_deals = result.selection.booked_deals
+            held = getattr(result.selection, "pending_approvals", None) or []
+            for entry in held:
+                self.state.seller_pending_approvals.append({"product_id": rec.product_id, **entry})
+            if not booked_deals and held:
+                # The seller holds the booking for its operator (HTTP 202).
+                # Not a failure: it is re-submitted once the seller decides.
+                logger.info(
+                    "Booking for %s is pending seller approval (%d held)",
+                    rec.product_id,
+                    len(held),
+                )
+                continue
             if not booked_deals:
                 # Orchestrator ran but no seller issued a deal (no sellers,
                 # no viable quotes, or every booking attempt failed).
@@ -1282,6 +1294,12 @@ class DealBookingFlow(Flow[BookingState]):
         if self.state.booked_lines:
             self.state.execution_status = ExecutionStatus.COMPLETED
             status = "success"
+        elif self.state.seller_pending_approvals:
+            # Nothing booked yet, but at least one seller is holding a
+            # booking for approval: the flow's work is done; the outcome
+            # is pending on the seller side.
+            self.state.execution_status = ExecutionStatus.COMPLETED
+            status = "pending_seller_approval"
         else:
             # Every approved recommendation failed to book.
             self.state.execution_status = ExecutionStatus.FAILED
@@ -1292,6 +1310,7 @@ class DealBookingFlow(Flow[BookingState]):
             "status": status,
             "booked": len(self.state.booked_lines),
             "failed": failed_bookings,
+            "pending_seller_approval": list(self.state.seller_pending_approvals),
             "total_impressions": sum(b.impressions for b in self.state.booked_lines),
             "total_cost": sum(b.cost for b in self.state.booked_lines),
         }

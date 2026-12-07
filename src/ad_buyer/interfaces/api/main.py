@@ -234,6 +234,7 @@ class BookingStatus(BaseModel):
     budget_allocations: dict[str, Any] | None = None
     recommendations: list[dict[str, Any]] | None = None
     booked_lines: list[dict[str, Any]] | None = None
+    seller_pending_approvals: list[dict[str, Any]] | None = None
     errors: list[str] | None = None
     created_at: str
     updated_at: str
@@ -329,6 +330,7 @@ async def get_booking_status(
         budget_allocations=job.get("budget_allocations"),
         recommendations=job.get("recommendations"),
         booked_lines=job.get("booked_lines"),
+        seller_pending_approvals=job.get("seller_pending_approvals"),
         errors=job.get("errors"),
         created_at=job["created_at"],
         updated_at=job["updated_at"],

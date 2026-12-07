@@ -413,6 +413,32 @@ except DealsClientError as e:
         deal = await client.book_deal(DealBookingRequest(quote_id=new_quote.quote_id))
 ```
 
+### Bookings Held for Seller Approval (HTTP 202)
+
+A seller with an approval gate on bookings answers `POST /api/v1/deals` with HTTP 202 and `{"status": "pending_approval", "approval_id": ...}` instead of a deal. No deal exists yet. `book_deal` raises `DealBookingPendingApproval` (not a `DealsClientError`), carrying `quote_id`, `approval_id` and the seller's `message`:
+
+```python
+from ad_buyer.clients.deals_client import DealBookingPendingApproval
+
+try:
+    deal = await client.book_deal(DealBookingRequest(quote_id=quote_id))
+except DealBookingPendingApproval as held:
+    # Re-submit the same quote_id once the seller's operator has decided.
+    print(f"Held for approval {held.approval_id}")
+```
+
+The multi-seller orchestrator keeps held bookings in `DealSelection.pending_approvals` rather than `failed_bookings`. Each one takes a deal slot and reserves its minimum spend. Re-submit one with `MultiSellerOrchestrator.resubmit_pending_booking(entry)`, which returns:
+
+| `status` | Meaning |
+|---|---|
+| `booked` | Approved; `deal` holds the seller-issued deal |
+| `pending` | Still awaiting the seller's operator; try again later |
+| `rejected` | 409 `booking_rejected`, `proposal_rejected` or `quote_already_booked`; stop |
+| `expired` | 410 `quote_expired`; stop and re-quote |
+| `error` | Any other failure |
+
+`DealBookingFlow` reports a run where nothing booked but a seller is holding a booking as `pending_seller_approval`, not `failed`. The booking job (`GET /bookings/{job_id}`) shows the same status and lists the held bookings in `seller_pending_approvals`.
+
 ### DealStore Persistence Errors
 
 The `DealsClient` and flow classes treat persistence as **best-effort**. If the `DealStore` fails (disk full, locked, etc.), the API call still succeeds --- you just lose the local record. Errors are logged but never re-raised.

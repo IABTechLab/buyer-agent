@@ -1177,6 +1177,49 @@ class TestApprovalAndBooking:
         assert result["booked"] == 0
         assert flow.state.execution_status == ExecutionStatus.FAILED
 
+    def test_seller_approval_hold_is_pending_not_failed(self, flow, mock_orchestrator):
+        """A seller holding every booking (HTTP 202) is pending, not FAILED (buyer#155)."""
+        self._setup_pending_approvals(flow)
+
+        async def _held(inventory_requirements, deal_params, budget, max_deals=3):
+            return OrchestrationResult(
+                discovered_sellers=[MagicMock(agent_id="seller-1")],
+                quote_results=[],
+                ranked_quotes=[],
+                selection=DealSelection(
+                    booked_deals=[],
+                    failed_bookings=[],
+                    total_spend=0.0,
+                    remaining_budget=budget,
+                    pending_approvals=[
+                        {
+                            "quote_id": f"quote-{deal_params.product_id}",
+                            "approval_id": f"apr-{deal_params.product_id}",
+                            "seller_id": "seller-1",
+                            "seller_url": "http://seller-1",
+                            "reserved_spend": 0.0,
+                            "message": "held",
+                        }
+                    ],
+                ),
+            )
+
+        mock_orchestrator.orchestrate.side_effect = _held
+
+        result = flow.approve_all()
+
+        assert result["status"] == "pending_seller_approval"
+        assert result["booked"] == 0
+        assert result["failed"] == []
+        assert len(result["pending_seller_approval"]) == 3
+        assert {e["approval_id"] for e in flow.state.seller_pending_approvals} == {
+            "apr-prod_a",
+            "apr-prod_b",
+            "apr-prod_c",
+        }
+        assert flow.state.execution_status == ExecutionStatus.COMPLETED
+        assert flow.state.errors == []
+
     def test_orchestrate_called_once_per_approved_recommendation(self, flow, mock_orchestrator):
         """Composition: one orchestrate call per approved recommendation.
 

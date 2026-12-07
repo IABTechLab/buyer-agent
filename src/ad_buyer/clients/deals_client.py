@@ -107,6 +107,43 @@ class DealsClientError(Exception):
         self.unsupported: list[dict[str, Any]] = unsupported or []
 
 
+def _is_pending_approval(payload: Any) -> bool:
+    """True when a booking response is a seller approval hold, not a deal.
+
+    Keyed on the body's ``status`` (a deal is never ``pending_approval``);
+    seller-agent sends it with HTTP 202.
+    """
+    return isinstance(payload, dict) and payload.get("status") == "pending_approval"
+
+
+class DealBookingPendingApproval(Exception):  # noqa: N818 - an outcome, not an error
+    """The seller is holding a booking for operator approval (HTTP 202).
+
+    An approval-gated seller answers ``POST /api/v1/deals`` with HTTP 202
+    and ``{"status": "pending_approval", "approval_id": ..., ...}`` instead
+    of a deal. No deal exists yet: once the seller's operator decides,
+    re-submitting the same ``quote_id`` returns the deal (200/201) or a
+    409 rejection.
+
+    This is deliberately NOT a ``DealsClientError`` subclass, so the
+    booking wrappers' ``except DealsClientError`` retry paths let it pass
+    through untouched.
+
+    Attributes:
+        quote_id: The quote whose booking is held.
+        approval_id: The seller's approval request id.
+        message: The seller's human-readable message.
+        body: The full 202 response body.
+    """
+
+    def __init__(self, *, quote_id: str, approval_id: str, message: str, body: dict[str, Any]):
+        super().__init__(message or f"Booking of quote {quote_id} is pending seller approval")
+        self.quote_id = quote_id
+        self.approval_id = approval_id
+        self.message = message
+        self.body = body
+
+
 class DealsClient:
     """Async client for the IAB Deals API v1.0 (quote-then-book flow).
 
@@ -231,6 +268,8 @@ class DealsClient:
             DealResponse with the seller-issued Deal ID.
 
         Raises:
+            DealBookingPendingApproval: The seller is holding the booking
+                for operator approval (HTTP 202, ``pending_approval``).
             DealsClientError: On HTTP or transport errors.
         """
         # Serialize the outbound booking as the shared DealBookingRequest
@@ -263,7 +302,15 @@ class DealsClient:
         if headers:
             kwargs["headers"] = headers
         response = await self._request_with_retry("POST", "/api/v1/deals", **kwargs)
-        wire_response = WireDealBookingResponse.model_validate(response.json())
+        payload = response.json()
+        if _is_pending_approval(payload):
+            raise DealBookingPendingApproval(
+                quote_id=str(payload.get("quote_id") or booking_request.quote_id),
+                approval_id=str(payload.get("approval_id") or ""),
+                message=str(payload.get("message") or ""),
+                body=payload,
+            )
+        wire_response = WireDealBookingResponse.model_validate(payload)
         result = from_wire_deal_booking_response(wire_response)
 
         # Persist to DealStore if available

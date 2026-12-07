@@ -148,6 +148,9 @@ async def execute_booking(
             await asyncio.to_thread(flow.approve_all)
             _merge_flow_errors(job, flow)
             job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
+            job["seller_pending_approvals"] = list(
+                getattr(flow.state, "seller_pending_approvals", None) or []
+            )
             job["status"] = "completed"
         else:
             job["status"] = "awaiting_approval"
@@ -171,6 +174,16 @@ async def execute_booking(
         persist(job_id, job)
 
 
+def _job_status_from_result(result: dict[str, Any]) -> str:
+    """Map a flow approval result to the booking job status."""
+    status = result.get("status")
+    if status == "success":
+        return "completed"
+    if status == "pending_seller_approval":
+        return "pending_seller_approval"
+    return "failed"
+
+
 async def approve(
     job_id: str,
     job: dict[str, Any],
@@ -187,8 +200,11 @@ async def approve(
     # approval (mirrors the kickoff path).
     _merge_flow_errors(job, flow)
 
-    job["status"] = "completed" if result.get("status") == "success" else "failed"
+    job["status"] = _job_status_from_result(result)
     job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
+    job["seller_pending_approvals"] = list(
+        getattr(flow.state, "seller_pending_approvals", None) or []
+    )
     # Refresh recommendations so pollers see live approved/rejected
     # statuses instead of the stale pending snapshot (main PR #87).
     job["recommendations"] = [r.model_dump(mode="json") for r in flow.state.pending_approvals]
@@ -221,8 +237,11 @@ async def approve_all(
     # approval (mirrors the kickoff path).
     _merge_flow_errors(job, flow)
 
-    job["status"] = "completed" if result.get("status") == "success" else "failed"
+    job["status"] = _job_status_from_result(result)
     job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
+    job["seller_pending_approvals"] = list(
+        getattr(flow.state, "seller_pending_approvals", None) or []
+    )
     # Refresh recommendations so pollers see live approved/rejected
     # statuses instead of the stale pending snapshot (main PR #87).
     job["recommendations"] = [r.model_dump(mode="json") for r in flow.state.pending_approvals]
