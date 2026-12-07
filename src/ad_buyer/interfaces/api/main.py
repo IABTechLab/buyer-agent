@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
@@ -205,6 +205,13 @@ class CampaignBrief(BaseModel):
     target_audience: dict[str, Any]
     kpis: dict[str, Any] = Field(default_factory=dict)
     channels: list[str] | None = None
+    deal_types: list[Literal["PG", "PD", "PA"]] | None = Field(
+        default=None,
+        description=(
+            'Preferred deal types, most preferred first (e.g. ["PG"] to buy display '
+            "as programmatic guaranteed). Omit to use the per-channel defaults."
+        ),
+    )
 
 
 class BookingRequest(BaseModel):

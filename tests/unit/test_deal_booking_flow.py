@@ -1418,3 +1418,83 @@ class TestCrewAI110FlowStateRegression:
             from ad_buyer.models.flow_state import BookingState
 
             flow.state = BookingState(campaign_brief={"name": "should_fail"})
+
+
+class TestBriefDealTypePreference:
+    """A brief can ask for a deal type (e.g. PG for display).
+
+    Without one, branding/performance lines were always quoted as PD: a buyer
+    had no way to buy display as programmatic guaranteed.
+    """
+
+    def _approve(self, flow, channel="branding"):
+        rec = _make_recommendation("prod_a", channel, 500000, 15.0)
+        rec.status = "pending_approval"
+        flow.state.pending_approvals = [rec]
+        flow.state.execution_status = ExecutionStatus.AWAITING_APPROVAL
+        return flow.approve_recommendations(["prod_a"])
+
+    def _deal_type(self, mock_orchestrator):
+        kwargs = mock_orchestrator.orchestrate.call_args.kwargs
+        return kwargs["deal_params"].deal_type, kwargs["inventory_requirements"].deal_types
+
+    @pytest.mark.parametrize("channel", ["branding", "performance", "mobile_app", "ctv"])
+    def test_no_preference_keeps_channel_defaults(self, flow, mock_orchestrator, channel):
+        self._approve(flow, channel)
+        expected = "PG" if channel == "ctv" else "PD"
+        assert self._deal_type(mock_orchestrator)[0] == expected
+
+    @pytest.mark.parametrize(
+        "brief_update",
+        [
+            {"deal_types": ["PG"]},
+            {"deal_types": ["pg", "PD"]},
+            {"deal_types": "PG"},
+            {"kpis": {"deal_types": ["PG"]}},
+            {"kpis": {"deal_type": "PG"}},
+        ],
+    )
+    def test_pg_preference_books_display_as_pg(self, flow, mock_orchestrator, brief_update):
+        flow.state.campaign_brief = {**flow.state.campaign_brief, **brief_update}
+
+        self._approve(flow, "branding")
+
+        deal_type, deal_types = self._deal_type(mock_orchestrator)
+        assert deal_type == "PG"
+        assert deal_types[0] == "PG"
+
+    def test_explicit_none_keeps_defaults(self, flow, mock_orchestrator):
+        # REST model_dump() sends deal_types=None when the field is omitted.
+        flow.state.campaign_brief = {**flow.state.campaign_brief, "deal_types": None}
+        self._approve(flow, "branding")
+        assert self._deal_type(mock_orchestrator)[0] == "PD"
+
+    @pytest.mark.parametrize("bad", [["XX"], ["PG", "guaranteed"], [3]])
+    def test_invalid_preference_fails_validation(self, flow, valid_campaign_brief, bad):
+        flow.state.campaign_brief = {**valid_campaign_brief, "deal_types": bad}
+
+        result = flow.receive_campaign_brief()
+
+        assert result["status"] == "failed"
+        assert flow.state.execution_status == ExecutionStatus.VALIDATION_FAILED
+        assert "Invalid deal_types" in flow.state.errors[0]
+
+
+class TestRestBriefDealTypes:
+    def test_field_is_optional_and_validated(self):
+        from pydantic import ValidationError
+
+        from ad_buyer.interfaces.api.main import CampaignBrief
+
+        base = {
+            "name": "c",
+            "objectives": ["awareness"],
+            "budget": 1000,
+            "start_date": "2027-01-10",
+            "end_date": "2027-01-31",
+            "target_audience": {},
+        }
+        assert CampaignBrief(**base).deal_types is None
+        assert CampaignBrief(**base, deal_types=["PG"]).model_dump()["deal_types"] == ["PG"]
+        with pytest.raises(ValidationError):
+            CampaignBrief(**base, deal_types=["guaranteed"])

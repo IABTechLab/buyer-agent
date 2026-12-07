@@ -96,6 +96,36 @@ _CHANNEL_DEAL_TYPES: dict[str, list[str]] = {
     "performance": ["PD", "PA"],
 }
 
+_VALID_DEAL_TYPES = ("PG", "PD", "PA")
+
+
+def _brief_deal_type_preference(brief: dict[str, Any]) -> tuple[list[str] | None, list[str]]:
+    """Read the brief's deal-type preference: ``(deal_types, invalid_values)``.
+
+    Accepts ``deal_types`` (list, or a single string) at the top level or in
+    ``kpis``; ``kpis.deal_type`` is accepted as a single value. Values are
+    upper-cased and de-duplicated in order. ``deal_types`` is None when the
+    brief states no preference, so the per-channel defaults apply.
+    """
+    kpis = brief.get("kpis")
+    kpis = kpis if isinstance(kpis, dict) else {}
+    raw: Any = brief.get("deal_types")
+    if raw is None:
+        raw = kpis.get("deal_types", kpis.get("deal_type"))
+    if raw is None:
+        return None, []
+    values = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else [raw]
+    preferred: list[str] = []
+    invalid: list[str] = []
+    for value in values:
+        normalized = value.strip().upper() if isinstance(value, str) else None
+        if normalized in _VALID_DEAL_TYPES:
+            if normalized not in preferred:
+                preferred.append(normalized)
+        else:
+            invalid.append(repr(value))
+    return (preferred or None), invalid
+
 
 def build_default_orchestrator() -> MultiSellerOrchestrator:
     """Build the production MultiSellerOrchestrator from settings.
@@ -338,6 +368,15 @@ class DealBookingFlow(Flow[BookingState]):
         # Validate budget
         if brief.get("budget", 0) <= 0:
             self.state.errors.append("Budget must be greater than 0")
+            self.state.execution_status = ExecutionStatus.VALIDATION_FAILED
+            return {"status": "failed", "errors": self.state.errors}
+
+        # Validate the optional deal-type preference
+        _, invalid_deal_types = _brief_deal_type_preference(brief)
+        if invalid_deal_types:
+            self.state.errors.append(
+                f"Invalid deal_types {', '.join(invalid_deal_types)}: expected PG, PD or PA"
+            )
             self.state.execution_status = ExecutionStatus.VALIDATION_FAILED
             return {"status": "failed", "errors": self.state.errors}
 
@@ -1327,11 +1366,14 @@ class DealBookingFlow(Flow[BookingState]):
         audience_plan = self._typed_audience_plan()
         brief = self.state.campaign_brief
         brief_ceiling, brief_target = self._brief_price_split()
+        # A deal-type preference on the brief (e.g. PG for display) overrides
+        # the per-channel defaults for every line.
+        brief_deal_types, _ = _brief_deal_type_preference(brief or {})
 
         results: list[tuple[ProductRecommendation, OrchestrationResult | None, str | None]] = []
         for rec in approved:
             media_type = _CHANNEL_MEDIA_TYPE_MAP.get(rec.channel, rec.channel)
-            deal_types = _CHANNEL_DEAL_TYPES.get(rec.channel, ["PD"])
+            deal_types = brief_deal_types or _CHANNEL_DEAL_TYPES.get(rec.channel, ["PD"])
 
             # Fallback: a brief without an explicit target/ceiling keeps
             # the pre-split semantics (both ride on the recommended CPM).
