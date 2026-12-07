@@ -1029,6 +1029,58 @@ class MultiSellerOrchestrator:
     # Stage 2: Request quotes in parallel
     # ------------------------------------------------------------------
 
+    async def _guard_target_overpay(
+        self,
+        client: Any,
+        quote_request: QuoteRequest,
+        quote: QuoteResponse,
+        seller_id: str,
+    ) -> QuoteResponse:
+        """Never pay the buyer's target when the seller's own price is lower.
+
+        A seller may adopt an "acceptable" ``target_cpm`` as the quoted
+        price even when its own tier price is lower (seller-agent
+        ``quote_service``), so a target above the tier price makes the buyer
+        overpay. When the quote comes back AT the target, re-quote without
+        it and keep the cheaper quote. A failed re-quote keeps the original.
+        """
+        target = quote_request.target_cpm
+        quoted = quote.pricing.final_cpm
+        if target is None or quoted is None:
+            return quote
+        quoted_money, target_money = _money_from_float(quoted), _money_from_float(target)
+        if (
+            quoted_money is None
+            or target_money is None
+            or quoted_money.amount_micros != target_money.amount_micros
+        ):
+            return quote
+        try:
+            untargeted = await asyncio.wait_for(
+                client.request_quote(quote_request.model_copy(update={"target_cpm": None})),
+                timeout=self._quote_timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - the targeted quote stands
+            logger.info(
+                "Seller %s: untargeted re-quote failed (%s); keeping %.2f",
+                seller_id,
+                exc,
+                quoted,
+            )
+            return quote
+        own_price = untargeted.pricing.final_cpm
+        if own_price is not None and own_price < quoted:
+            logger.info(
+                "Seller %s quoted the buyer's target %.2f but its own price is %.2f; "
+                "using the lower quote %s",
+                seller_id,
+                quoted,
+                own_price,
+                untargeted.quote_id,
+            )
+            return untargeted
+        return quote
+
     async def request_quotes_parallel(
         self,
         sellers: list[AgentCard],
@@ -1119,6 +1171,9 @@ class MultiSellerOrchestrator:
                 quote = await asyncio.wait_for(
                     client.request_quote(quote_request),
                     timeout=self._quote_timeout,
+                )
+                quote = await self._guard_target_overpay(
+                    client, quote_request, quote, seller.agent_id
                 )
 
                 cpm_display = (
