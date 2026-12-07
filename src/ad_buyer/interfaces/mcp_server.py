@@ -52,7 +52,7 @@ from ..clients.mixpeek_client import MixpeekClient, MixpeekError
 from ..config.settings import Settings
 from ..media_kit.client import MediaKitClient
 from ..registry import AampRegistryClient, RegistryClient, create_registry_client
-from ..services import deal_service, discovery_service
+from ..services import deal_service, discovery_service, seller_booking_service
 from ..services.setup_wizard import SetupWizard
 from ..storage import health as storage_health
 from ..storage.campaign_store import CampaignStore
@@ -1055,6 +1055,137 @@ async def discover_sellers(capability: str | None = None) -> str:
     registry = _get_registry_client()
     result = await discovery_service.discover_sellers(registry, capability)
     return json.dumps(result, indent=2)
+
+
+def _get_booking_orchestrator(seller_url: str | None = None) -> Any:
+    """Booking orchestrator: the named seller only, or settings-driven discovery."""
+    from ..flows.deal_booking_flow import build_default_orchestrator
+
+    if seller_url:
+        return build_default_orchestrator(
+            registry_client=seller_booking_service.FixedSellers([seller_url])
+        )
+    return build_default_orchestrator()
+
+
+@mcp.tool()
+@_require_operator
+async def request_quotes(
+    product_id: str,
+    impressions: int,
+    media_type: str = "display",
+    deal_type: str = "PD",
+    flight_start: str = "",
+    flight_end: str = "",
+    max_cpm: float = 0,
+    target_cpm: float = 0,
+    seller_url: str | None = None,
+) -> str:
+    """Request price quotes from sellers for a product. Never books.
+
+    Goes through the canonical pipeline (discover -> quote -> rank). Use
+    this before book_deals to preview prices.
+
+    Args:
+        product_id: Seller product ID (see get_seller_media_kit).
+        impressions: Impression volume to quote.
+        media_type: display, video, mobile, ctv or linear_tv.
+        deal_type: PG, PD or PA.
+        flight_start: Flight start date (YYYY-MM-DD).
+        flight_end: Flight end date (YYYY-MM-DD).
+        max_cpm: Ceiling CPM; quotes above it are dropped (0 = none). Not sent
+            to the seller as a price.
+        target_cpm: Optional opening price to ask the seller for (0 = none).
+        seller_url: Quote only this seller. Omit to use seller discovery.
+
+    Returns a JSON object with:
+    - sellers: number of sellers asked
+    - quotes: ranked quotes (best first) with quote_id, seller, product,
+      deal_type, final_cpm, effective_cpm, impressions, expires_at, score
+    - errors: per-seller failures
+    """
+    try:
+        requirements, params = seller_booking_service.build_request(
+            product_id=product_id,
+            impressions=impressions,
+            media_type=media_type,
+            deal_type=deal_type,
+            flight_start=flight_start,
+            flight_end=flight_end,
+            max_cpm=max_cpm,
+            target_cpm=target_cpm,
+        )
+    except ValueError as exc:
+        return json.dumps({"error": "invalid_request", "detail": str(exc)})
+    orchestrator = _get_booking_orchestrator(seller_url)
+    result = await seller_booking_service.request_quotes(orchestrator, requirements, params)
+    return json.dumps(result, indent=2, default=str)
+
+
+@mcp.tool()
+@_require_operator
+async def book_deals(
+    product_id: str,
+    budget: float,
+    impressions: int,
+    media_type: str = "display",
+    deal_type: str = "PD",
+    flight_start: str = "",
+    flight_end: str = "",
+    max_cpm: float = 0,
+    target_cpm: float = 0,
+    max_deals: int = 1,
+    seller_url: str | None = None,
+) -> str:
+    """Book deals with sellers: quote, rank and book the best within budget.
+
+    Commits money: the seller issues a real deal ID. Goes through the
+    canonical pipeline (discover -> quote -> rank -> negotiate -> book) and
+    records each booked deal locally (see list_deals / inspect_deal).
+
+    Args:
+        product_id: Seller product ID (see get_seller_media_kit).
+        budget: Spend limit for this booking.
+        impressions: Impression volume to book.
+        media_type: display, video, mobile, ctv or linear_tv.
+        deal_type: PG, PD or PA.
+        flight_start: Flight start date (YYYY-MM-DD).
+        flight_end: Flight end date (YYYY-MM-DD).
+        max_cpm: Ceiling CPM; nothing above it is booked (0 = none). Not sent
+            to the seller as a price.
+        target_cpm: Optional opening price to ask the seller for (0 = none).
+        max_deals: Most deals to book (default 1).
+        seller_url: Book only with this seller. Omit to use seller discovery.
+
+    Returns a JSON object with:
+    - booked: deals with the seller-issued deal_id, quote_id, seller, product,
+      deal_type, final_cpm, impressions, flight dates and local_record_id
+    - failed: quotes that were not booked, with the reason
+    - total_spend, remaining_budget, sellers, quote_errors
+    """
+    try:
+        requirements, params = seller_booking_service.build_request(
+            product_id=product_id,
+            impressions=impressions,
+            media_type=media_type,
+            deal_type=deal_type,
+            flight_start=flight_start,
+            flight_end=flight_end,
+            max_cpm=max_cpm,
+            target_cpm=target_cpm,
+        )
+        orchestrator = _get_booking_orchestrator(seller_url)
+        result = await seller_booking_service.book_deals(
+            orchestrator,
+            requirements,
+            params,
+            budget=budget,
+            max_deals=max_deals,
+            store=_get_deal_store(),
+        )
+    except ValueError as exc:
+        return json.dumps({"error": "invalid_request", "detail": str(exc)})
+    return json.dumps(result, indent=2, default=str)
 
 
 @mcp.tool()
