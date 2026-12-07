@@ -19,7 +19,7 @@ SELLER_ENDPOINTS=http://localhost:8000
 IAB_SERVER_URL=http://localhost:8001
 
 # Optional overrides
-DEFAULT_LLM_MODEL=anthropic/claude-sonnet-4-5-20250929
+DEFAULT_LLM_MODEL=anthropic/claude-sonnet-5-5
 MANAGER_LLM_MODEL=anthropic/claude-opus-4-8
 LOG_LEVEL=INFO
 ```
@@ -83,7 +83,7 @@ endpoints = settings.get_seller_endpoints()
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `DEFAULT_LLM_MODEL` | `str` | `anthropic/claude-sonnet-4-5-20250929` | Model for Level 2 channel specialists and Level 3 functional agents. |
+| `DEFAULT_LLM_MODEL` | `str` | `anthropic/claude-sonnet-5-5` | Model for Level 2 channel specialists and Level 3 functional agents. |
 | `MANAGER_LLM_MODEL` | `str` | `anthropic/claude-opus-4-8` | Model for the Level 1 Portfolio Manager. Opus is used for strategic reasoning. |
 | `LLM_TEMPERATURE` | `float` | `0.3` | Default temperature for LLM calls. Individual agents may override this. |
 | `LLM_MAX_TOKENS` | `int` | `4096` | Maximum token output for LLM responses. |
@@ -102,7 +102,7 @@ MANAGER_LLM_MODEL=anthropic/claude-opus-4-8
 
 | Provider | Model Format | API Key Variable | Install Extra |
 |----------|-------------|-----------------|---------------|
-| **Anthropic** (default) | `anthropic/claude-sonnet-4-5-20250929` | `ANTHROPIC_API_KEY` | `crewai[anthropic]` |
+| **Anthropic** (default) | `anthropic/claude-sonnet-5-5` | `ANTHROPIC_API_KEY` | `crewai[anthropic]` |
 | **OpenAI** | `openai/gpt-4o` | `OPENAI_API_KEY` | none — the `openai` SDK is a core CrewAI dependency |
 | **Google Gemini** | `gemini/gemini-2.5-flash` | `GOOGLE_API_KEY` | `crewai[google-genai]` |
 | **Azure OpenAI** | `azure/my-deployment` | `AZURE_API_KEY`, `AZURE_API_BASE` | none — uses the same core `openai` SDK client |
