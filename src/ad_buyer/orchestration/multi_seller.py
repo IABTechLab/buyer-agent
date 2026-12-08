@@ -1787,19 +1787,21 @@ class MultiSellerOrchestrator:
             if len(booked_deals) >= count:
                 break
 
-            # Skip if minimum spend exceeds remaining budget
-            if nq.minimum_spend > 0 and nq.minimum_spend > remaining_budget:
-                logger.info(
-                    "Skipping quote %s: minimum spend %.2f exceeds remaining budget %.2f",
-                    nq.quote_id,
-                    nq.minimum_spend,
-                    remaining_budget,
-                )
-                continue
-
             # Cost the deal (CPM x impressions / 1000), not just its minimum
             # spend: the budget is a hard bound on what is committed.
+            # Currency: this compares the seller's CPM with the budget
+            # directly, so both must be in the campaign currency (buyer-agent#172
+            # requests quotes in it). A quote in another currency must be
+            # converted, or refused, before this point.
             quoted_cost = _deal_cost(nq.raw_cpm, nq.impressions)
+            if quoted_cost is None and nq.raw_cpm is not None:
+                # No volume (open-volume deal): only the minimum spend can
+                # be checked, so the budget does not cap this deal.
+                logger.info(
+                    "Quote %s has no impression volume; budget checks only its minimum spend %.2f",
+                    nq.quote_id,
+                    nq.minimum_spend,
+                )
             commitment = max(quoted_cost or 0.0, nq.minimum_spend)
             if commitment > remaining_budget + _BUDGET_EPSILON:
                 logger.info(
@@ -1808,13 +1810,17 @@ class MultiSellerOrchestrator:
                     commitment,
                     remaining_budget,
                 )
+                if quoted_cost is not None and quoted_cost >= nq.minimum_spend:
+                    what = f"{nq.impressions:,} impressions at {nq.raw_cpm} CPM"
+                else:
+                    what = "minimum spend"
                 failed_bookings.append(
                     {
                         "quote_id": nq.quote_id,
                         "seller_id": nq.seller_id,
                         "error": (
-                            f"cost {commitment:,.2f} ({nq.impressions or 0:,} impressions at "
-                            f"{nq.raw_cpm} CPM) exceeds remaining budget {remaining_budget:,.2f}"
+                            f"cost {commitment:,.2f} ({what}) exceeds remaining budget "
+                            f"{remaining_budget:,.2f}"
                         ),
                         "error_code": "budget_exceeded",
                     }

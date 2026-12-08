@@ -128,13 +128,22 @@ def _format_orchestration_result(result: Any) -> str:
                 if deal.pricing.final_cpm is not None
                 else "CPM on request"
             )
-            impressions = deal.terms.impressions or 0
+            impressions = deal.terms.impressions
+            volume = f"{impressions:,} impressions" if impressions else "open volume"
             lines.append(
                 f"  - Deal ID {deal.deal_id} (seller-issued) | quote {deal.quote_id} | "
-                f"{deal.deal_type} | {cpm} | {impressions:,} impressions"
+                f"{deal.deal_type} | {cpm} | {volume}"
             )
         lines.append(f"Total spend: ${selection.total_spend:,.2f}")
         lines.append(f"Remaining budget: ${selection.remaining_budget:,.2f}")
+        open_volume = sum(1 for d in selection.booked_deals if not d.terms.impressions)
+        if open_volume:
+            # No volume means no cost to check: the budget can't cap it.
+            lines.append(
+                f"Note: {open_volume} deal(s) have no fixed volume, so their spend "
+                "is not capped by the budget and is not included in the total above "
+                "(only any minimum spend is)."
+            )
     else:
         lines.append("No deals were booked.")
 

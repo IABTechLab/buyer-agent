@@ -163,3 +163,212 @@ class TestSelectAndBookBudget:
         )
         assert len(selection.booked_deals) == 1
         assert selection.total_spend == 20.0
+
+
+class TestMinimumSpendAboveCpmCost:
+    """The commitment is the larger of the CPM cost and the minimum spend."""
+
+    @pytest.mark.asyncio
+    async def test_minimum_spend_over_budget_is_refused(self, orchestrator, clients):
+        # CPM cost $100 fits a $500 budget, but the $1,000 minimum spend doesn't.
+        selection = await _book(
+            orchestrator, clients, [_quote("q1", 10.0, 10_000, minimum_spend=1_000.0)], budget=500.0
+        )
+        assert selection.booked_deals == []
+        clients[_url("q1")].book_deal.assert_not_called()
+        assert selection.failed_bookings[0]["error_code"] == "budget_exceeded"
+        assert "1,000.00" in selection.failed_bookings[0]["error"]
+
+    @pytest.mark.asyncio
+    async def test_minimum_spend_is_the_spend_when_larger(self, orchestrator, clients):
+        selection = await _book(
+            orchestrator,
+            clients,
+            [_quote("q1", 10.0, 10_000, minimum_spend=1_000.0)],
+            budget=5_000.0,
+        )
+        assert len(selection.booked_deals) == 1
+        assert selection.total_spend == 1_000.0
+        assert selection.remaining_budget == 4_000.0
+
+
+# ---------------------------------------------------------------------------
+# The flow's lines must be bookable: cost and volume agree
+# ---------------------------------------------------------------------------
+
+
+def _bounds(max_cost: float | None = 10_000.0, max_cpm: float | None = None):
+    from ad_buyer.booking.recommendation_guard import RecommendationBounds
+
+    return RecommendationBounds(max_cpm=max_cpm, max_cost=max_cost)
+
+
+def _guard(item: dict, bounds):
+    from ad_buyer.booking.recommendation_guard import validate_and_clamp_recommendation
+
+    return validate_and_clamp_recommendation({"product_id": "p1", **item}, "branding", bounds)
+
+
+class TestRecommendationCostAndVolumeAgree:
+    def test_clamped_cost_scales_impressions(self):
+        rec = _guard({"cpm": 13.5, "impressions": 5_000_000, "cost": 67_500.0}, _bounds())
+        assert rec.cost == 10_000.0
+        assert rec.impressions == 740_740  # floor(10,000 / 13.5 * 1000)
+        assert _deal_cost(rec.cpm, rec.impressions) <= rec.cost
+
+    def test_missing_cost_is_computed(self):
+        rec = _guard({"cpm": 13.5, "impressions": 500_000}, _bounds())
+        assert rec.cost == 6_750.0
+        assert rec.impressions == 500_000
+
+    def test_missing_cost_is_bounded_by_channel_budget(self):
+        rec = _guard({"cpm": 13.5, "impressions": 500_000}, _bounds(max_cost=5_000.0))
+        assert rec.cost == 5_000.0
+        assert rec.impressions == 370_370
+        assert _deal_cost(rec.cpm, rec.impressions) <= rec.cost
+
+    def test_clamped_cpm_keeps_a_consistent_line(self):
+        # CPM 200 clamped to 20: 100k impressions now cost $2,000, within cost.
+        rec = _guard({"cpm": 200.0, "impressions": 100_000, "cost": 5_000.0}, _bounds(max_cpm=20.0))
+        assert (rec.cpm, rec.impressions, rec.cost) == (20.0, 100_000, 5_000.0)
+
+    def test_low_llm_cost_scales_impressions(self):
+        rec = _guard({"cpm": 10.0, "impressions": 100_000, "cost": 500.0}, _bounds())
+        assert rec.impressions == 50_000
+        assert rec.cost == 500.0
+
+    def test_consistent_line_is_unchanged(self):
+        rec = _guard({"cpm": 12.0, "impressions": 100_000, "cost": 1_200.0}, _bounds())
+        assert (rec.cpm, rec.impressions, rec.cost) == (12.0, 100_000, 1_200.0)
+
+    @pytest.mark.parametrize(
+        "item",
+        [
+            {"cpm": 0, "impressions": 100_000, "cost": 0},
+            {"cpm": 10.0, "impressions": 0, "cost": 0},
+        ],
+    )
+    def test_uncostable_line_is_left_alone(self, item):
+        rec = _guard(item, _bounds())
+        assert (rec.cpm, rec.impressions, rec.cost) == (
+            float(item["cpm"]),
+            item["impressions"],
+            float(item["cost"]),
+        )
+
+
+class TestFlowBooksAClampedLine:
+    """Kishore's case: a guard-clamped line used to reach select_and_book
+    with 5,000,000 impressions and a $10,000 budget, and was refused."""
+
+    @pytest.mark.parametrize(
+        "llm_line",
+        [
+            # cost clamped to the channel budget
+            {"cpm": 13.5, "impressions": 5_000_000, "cost": 67_500.0},
+            # cost missing
+            {"cpm": 13.5, "impressions": 5_000_000},
+        ],
+    )
+    def test_clamped_line_books(self, llm_line):
+        import json
+        from unittest.mock import MagicMock
+
+        from ad_buyer.flows.deal_booking_flow import DealBookingFlow
+        from ad_buyer.models.flow_state import ChannelAllocation, ExecutionStatus
+        from ad_buyer.orchestration.multi_seller import OrchestrationResult
+
+        seller = AsyncMock()
+        seen: list[dict] = []
+
+        async def _book_deal(request):
+            return _deal(request.quote_id, 13.5, seen[-1]["impressions"])
+
+        seller.book_deal = AsyncMock(side_effect=_book_deal)
+        real = MultiSellerOrchestrator(
+            registry_client=AsyncMock(),
+            deals_client_factory=lambda url, **kw: seller,
+            event_bus=AsyncMock(),
+            quote_normalizer=QuoteNormalizer(),
+        )
+
+        class _Orchestrator:
+            """Quotes at the line's CPM and volume, then runs the real select_and_book."""
+
+            async def orchestrate(self, inventory_requirements, deal_params, budget, max_deals=3):
+                seen.append({"impressions": deal_params.impressions, "budget": budget})
+                quote = _quote("q1", 13.5, deal_params.impressions)
+                selection = await real.select_and_book(
+                    ranked_quotes=[quote],
+                    budget=budget,
+                    count=max_deals,
+                    quote_seller_map={"q1": "http://seller"},
+                )
+                return OrchestrationResult(
+                    discovered_sellers=[],
+                    quote_results=[],
+                    ranked_quotes=[quote],
+                    selection=selection,
+                )
+
+        flow = DealBookingFlow(
+            client=MagicMock(),
+            orchestrator=_Orchestrator(),
+            campaign_brief={
+                "objectives": ["awareness"],
+                "budget": 50_000.0,
+                "start_date": "2027-04-01",
+                "end_date": "2027-04-30",
+                "target_audience": {"geo": ["US"]},
+            },
+        )
+        flow.state.budget_allocations = {
+            "branding": ChannelAllocation(
+                channel="branding", budget=10_000.0, percentage=20.0, rationale="x"
+            )
+        }
+        payload = json.dumps([{"product_id": "p1", "product_name": "N", **llm_line}])
+        flow.state.pending_approvals = flow._parse_recommendations(payload, "branding")
+        flow.state.execution_status = ExecutionStatus.AWAITING_APPROVAL
+
+        result = flow.approve_all()
+
+        assert seen == [{"impressions": 740_740, "budget": 10_000.0}]
+        assert result["booked"] == 1, result
+        assert flow.state.booked_lines[0].cost <= 10_000.0
+
+
+class TestChatShowsOpenVolume:
+    def test_open_volume_deal_is_flagged_not_reported_as_free(self):
+        from types import SimpleNamespace
+
+        from ad_buyer.interfaces.chat.main import _format_orchestration_result
+
+        selection = SimpleNamespace(
+            booked_deals=[_deal("q1", 13.5, None)],
+            failed_bookings=[],
+            total_spend=0.0,
+            remaining_budget=50.0,
+        )
+        text = _format_orchestration_result(
+            SimpleNamespace(selection=selection, discovered_sellers=[], ranked_quotes=[])
+        )
+        assert "open volume" in text
+        assert "not capped by the budget" in text
+
+    def test_fixed_volume_has_no_note(self):
+        from types import SimpleNamespace
+
+        from ad_buyer.interfaces.chat.main import _format_orchestration_result
+
+        selection = SimpleNamespace(
+            booked_deals=[_deal("q1", 13.5, 500_000)],
+            failed_bookings=[],
+            total_spend=6_750.0,
+            remaining_budget=3_250.0,
+        )
+        text = _format_orchestration_result(
+            SimpleNamespace(selection=selection, discovered_sellers=[], ranked_quotes=[])
+        )
+        assert "500,000 impressions" in text
+        assert "not capped" not in text
