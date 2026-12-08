@@ -30,6 +30,7 @@ Reference: Campaign Automation Strategic Plan, Section 7.2
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -327,6 +328,12 @@ class DealParams:
             enum in ``media_type``). Used by cross-seller product
             resolution's channel/ad-format fallback. When None,
             resolution falls back to ``media_type``.
+        preferred_deal_types: The campaign brief's deal-type preference,
+            most preferred first (e.g. ``["PG", "PD"]``). When set, each
+            seller is quoted the first preferred type its resolved product
+            sells (the catalog's ``ext.deal_types``), and a seller whose
+            product sells none of them is skipped with a
+            ``deal_type_not_supported`` error. None keeps ``deal_type``.
     """
 
     product_id: str
@@ -339,6 +346,46 @@ class DealParams:
     audience_plan: AudiencePlan | None = None
     product_name: str | None = None
     channel: str | None = None
+    preferred_deal_types: list[str] | None = None
+
+
+def _product_deal_types(product: Any) -> list[str]:
+    """Deal types a catalog product is sold as (``ext.deal_types``), upper-cased.
+
+    Empty when the seller doesn't say, so the caller can't check.
+    """
+    ext = getattr(product, "ext", None) or {}
+    raw = ext.get("deal_types") if isinstance(ext, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [str(v).strip().upper() for v in raw if isinstance(v, str) and v.strip()]
+
+
+def _choose_deal_type(
+    deal_params: DealParams, product: Any | None
+) -> tuple[str | None, str | None]:
+    """Pick the deal type to quote one seller: ``(deal_type, error)``.
+
+    Without a brief preference, ``deal_params.deal_type`` is used as before.
+    With one, the first preferred type the resolved product is sold as
+    wins; if it sells none of them, ``deal_type`` is None and ``error``
+    says why. When the product's deal types are unknown (no catalog, or
+    the seller doesn't list them) the most preferred type is used.
+    """
+    preferred = deal_params.preferred_deal_types
+    if not preferred:
+        return deal_params.deal_type, None
+    sold = _product_deal_types(product) if product is not None else []
+    if not sold:
+        return preferred[0], None
+    for deal_type in preferred:
+        if deal_type in sold:
+            return deal_type, None
+    product_id = getattr(product, "id", None) or deal_params.product_id
+    return None, (
+        f"deal_type_not_supported: product {product_id!r} is sold as "
+        f"{', '.join(sold)}; the brief asks for {', '.join(preferred)}"
+    )
 
 
 @dataclass
@@ -906,6 +953,19 @@ class MultiSellerOrchestrator:
         seller: AgentCard,
         deal_params: DealParams,
     ) -> tuple[str | None, str, str | None, list[dict[str, Any]]]:
+        """Resolve the recommended product onto ONE seller's catalog (id only).
+
+        See ``_resolve_catalog_product``; this returns the product's id in
+        place of the product.
+        """
+        product, outcome, error, invalid = await self._resolve_catalog_product(seller, deal_params)
+        return (product.id if product is not None else None), outcome, error, invalid
+
+    async def _resolve_catalog_product(
+        self,
+        seller: AgentCard,
+        deal_params: DealParams,
+    ) -> tuple[Any | None, str, str | None, list[dict[str, Any]]]:
         """Resolve the recommended product onto ONE seller's own catalog.
 
         Invariant enforced: a product ID is only ever sent to the seller
@@ -933,8 +993,8 @@ class MultiSellerOrchestrator:
         ``catalog_error`` carrying the per-product reasons.
 
         Returns:
-            (resolved_product_id, outcome, error, invalid_products).
-            ``resolved_product_id`` is None when the seller must be
+            (resolved_product, outcome, error, invalid_products).
+            ``resolved_product`` is None when the seller must be
             skipped; ``error`` then holds a ``product_not_resolvable: ...``
             message for the SellerQuoteResult. ``outcome`` is one of
             "exact_id" / "name_match" / "channel_match" / "unresolved" /
@@ -985,7 +1045,7 @@ class MultiSellerOrchestrator:
         # Tier 1: the recommended ID is native to this seller's catalog.
         for product in products:
             if product.id == deal_params.product_id:
-                return product.id, "exact_id", None, invalid_products
+                return product, "exact_id", None, invalid_products
 
         # Tier 2: equivalent product by name (case-insensitive exact).
         if deal_params.product_name:
@@ -995,7 +1055,7 @@ class MultiSellerOrchestrator:
                 key=lambda p: p.id or "",
             )
             if named:
-                return named[0].id, "name_match", None, invalid_products
+                return named[0], "name_match", None, invalid_products
 
         # Tier 3: equivalent product by channel/ad-format. Both sides are
         # normalized through the shared alias table so the buyer's channel
@@ -1014,7 +1074,7 @@ class MultiSellerOrchestrator:
             # Deterministic, buyer-favorable pick: cheapest declared price
             # first (unpriced/on-request products sort last), then by id.
             candidates.sort(key=lambda p: (p.base_price <= 0, p.base_price, p.id or ""))
-            return candidates[0].id, "channel_match", None, invalid_products
+            return candidates[0], "channel_match", None, invalid_products
 
         return (
             None,
@@ -1058,13 +1118,15 @@ class MultiSellerOrchestrator:
             # recommended product onto THIS seller's catalog before quoting.
             # Without a catalog client factory, legacy passthrough applies.
             product_id = deal_params.product_id
+            resolved_product: Any | None = None
             if self._catalog_client_factory is not None:
                 (
-                    resolved_id,
+                    resolved_product,
                     outcome,
                     resolve_error,
                     invalid_products,
-                ) = await self._resolve_product_for_seller(seller, deal_params)
+                ) = await self._resolve_catalog_product(seller, deal_params)
+                resolved_id = resolved_product.id if resolved_product is not None else None
                 await self._emit(
                     EventType.PRODUCT_RESOLUTION,
                     payload={
@@ -1101,12 +1163,25 @@ class MultiSellerOrchestrator:
                     )
                 product_id = resolved_id
 
+            # The brief's deal-type preference, against what THIS seller's
+            # product is sold as: never quote a type the product isn't sold as.
+            deal_type, deal_type_error = _choose_deal_type(deal_params, resolved_product)
+            if deal_type is None:
+                logger.info("Skipping seller %s: %s", seller.agent_id, deal_type_error)
+                return SellerQuoteResult(
+                    seller_id=seller.agent_id,
+                    seller_url=seller_url,
+                    quote=None,
+                    deal_type=deal_params.deal_type,
+                    error=deal_type_error,
+                )
+
             try:
                 client = self._client_for_booking(seller_url)
 
                 quote_request = QuoteRequest(
                     product_id=product_id,
-                    deal_type=deal_params.deal_type,
+                    deal_type=deal_type,
                     impressions=deal_params.impressions,
                     flight_start=deal_params.flight_start,
                     flight_end=deal_params.flight_end,
@@ -1137,7 +1212,7 @@ class MultiSellerOrchestrator:
                     seller_id=seller.agent_id,
                     seller_url=seller_url,
                     quote=quote,
-                    deal_type=deal_params.deal_type,
+                    deal_type=deal_type,
                     error=None,
                 )
 
@@ -1148,7 +1223,7 @@ class MultiSellerOrchestrator:
                     seller_id=seller.agent_id,
                     seller_url=seller_url,
                     quote=None,
-                    deal_type=deal_params.deal_type,
+                    deal_type=deal_type,
                     error=msg,
                 )
             except Exception as exc:  # noqa: BLE001 - per-seller isolation; one failure must not block others
@@ -1162,7 +1237,7 @@ class MultiSellerOrchestrator:
                     seller_id=seller.agent_id,
                     seller_url=seller_url,
                     quote=None,
-                    deal_type=deal_params.deal_type,
+                    deal_type=deal_type,
                     error=msg,
                 )
 
@@ -1299,7 +1374,8 @@ class MultiSellerOrchestrator:
                 seller_id=result.seller_id,
                 quote=result.quote,
                 quote_cpm=cpm,
-                deal_params=deal_params,
+                # Negotiate (and re-quote) the deal type this seller was quoted.
+                deal_params=dataclasses.replace(deal_params, deal_type=result.deal_type),
                 max_cpm=max_cpm,
             )
             records.append(record)

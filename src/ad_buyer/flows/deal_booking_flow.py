@@ -111,7 +111,10 @@ def _brief_deal_type_preference(brief: dict[str, Any]) -> tuple[list[str] | None
     kpis = kpis if isinstance(kpis, dict) else {}
     raw: Any = brief.get("deal_types")
     if raw is None:
-        raw = kpis.get("deal_types", kpis.get("deal_type"))
+        raw = kpis.get("deal_types")
+    if raw is None:
+        # A null kpis.deal_types must not hide a set kpis.deal_type.
+        raw = kpis.get("deal_type")
     if raw is None:
         return None, []
     values = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else [raw]
@@ -1253,9 +1256,17 @@ class DealBookingFlow(Flow[BookingState]):
             if not booked_deals:
                 # Orchestrator ran but no seller issued a deal (no sellers,
                 # no viable quotes, or every booking attempt failed).
-                details = result.selection.failed_bookings or [
-                    {"error": "no viable quotes from any seller"}
-                ]
+                # Say why: booking failures first, else each seller's quote
+                # error (e.g. deal_type_not_supported), else no quotes.
+                details = (
+                    result.selection.failed_bookings
+                    or [
+                        {"seller_id": qr.seller_id, "error": qr.error}
+                        for qr in result.quote_results
+                        if qr.quote is None and qr.error
+                    ]
+                    or [{"error": "no viable quotes from any seller"}]
+                )
                 msg = f"No deal booked for {rec.product_id}: {details}"
                 logger.warning(msg)
                 self.state.errors.append(msg)
@@ -1366,8 +1377,10 @@ class DealBookingFlow(Flow[BookingState]):
         audience_plan = self._typed_audience_plan()
         brief = self.state.campaign_brief
         brief_ceiling, brief_target = self._brief_price_split()
-        # A deal-type preference on the brief (e.g. PG for display) overrides
-        # the per-channel defaults for every line.
+        # A deal-type preference on the brief (e.g. PG for display) replaces
+        # the per-channel defaults. The orchestrator quotes each seller the
+        # first preferred type its product is actually sold as, and skips
+        # a seller whose product sells none of them.
         brief_deal_types, _ = _brief_deal_type_preference(brief or {})
 
         results: list[tuple[ProductRecommendation, OrchestrationResult | None, str | None]] = []
@@ -1405,6 +1418,7 @@ class DealBookingFlow(Flow[BookingState]):
                 # don't contain rec.product_id.
                 product_name=rec.product_name,
                 channel=media_type,
+                preferred_deal_types=brief_deal_types,
             )
 
             try:

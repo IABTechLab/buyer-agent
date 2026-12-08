@@ -48,7 +48,7 @@ Start a new booking workflow. The flow runs in the background; poll `GET /bookin
 | `target_audience` | `object` | yes | Audience targeting specification |
 | `kpis` | `object` | no | Key performance indicators |
 | `channels` | `list[string]` | no | Preferred channels (e.g. `branding`, `ctv`, `mobile_app`, `performance`) |
-| `deal_types` | `list[string]` | no | Preferred deal types, most preferred first: `PG`, `PD` or `PA` (e.g. `["PG"]` to buy display as programmatic guaranteed). Applies to every line; omit to use the per-channel defaults |
+| `deal_types` | `list[string]` | no | Preferred deal types, most preferred first: `PG`, `PD` or `PA` (e.g. `["PG"]` to buy display as programmatic guaranteed). Case-insensitive; a single string is accepted. Each seller is quoted the first of these its product is sold as (the catalog's `deal_types`); a seller whose product sells none of them is skipped with `deal_type_not_supported`, and that reason is reported on the line if nothing books. Omit to use the per-channel defaults |
 
 ### Response --- `BookingResponse`
 

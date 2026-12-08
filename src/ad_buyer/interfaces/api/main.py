@@ -13,7 +13,7 @@ from typing import Any, Literal
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from ... import __version__
@@ -209,9 +209,27 @@ class CampaignBrief(BaseModel):
         default=None,
         description=(
             'Preferred deal types, most preferred first (e.g. ["PG"] to buy display '
-            "as programmatic guaranteed). Omit to use the per-channel defaults."
+            "as programmatic guaranteed). Each seller is quoted the first of these "
+            "its product is sold as. Case-insensitive; a single string is accepted. "
+            "Omit to use the per-channel defaults."
         ),
     )
+
+    @field_validator("deal_types", mode="before")
+    @classmethod
+    def _normalize_deal_types(cls, value: Any) -> Any:
+        """Accept what the flow accepts: a single string, any case; de-duplicate."""
+        if value is None:
+            return None
+        values = [value] if isinstance(value, str) else value
+        if not isinstance(values, list):
+            return value
+        normalized: list[Any] = []
+        for item in values:
+            item = item.strip().upper() if isinstance(item, str) else item
+            if item not in normalized:
+                normalized.append(item)
+        return normalized
 
 
 class BookingRequest(BaseModel):
