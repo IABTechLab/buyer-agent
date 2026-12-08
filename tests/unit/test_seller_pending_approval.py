@@ -275,3 +275,52 @@ class TestJobStatusAndChat:
         )
         assert "Pending seller approval (1)" in text
         assert "approval apr-123" in text
+
+
+class TestCliShowsHeldBookings:
+    """The CLI must not report a held booking as a failure."""
+
+    def _render(self, result):
+        from rich.console import Console
+
+        from ad_buyer.interfaces.cli import main as cli
+
+        console = Console(record=True, width=200)
+        original = cli.console
+        cli.console = console
+        try:
+            cli._show_booking_result(result)
+        finally:
+            cli.console = original
+        return console.export_text()
+
+    def test_all_held_is_pending_not_failed(self):
+        out = self._render(
+            {
+                "status": "pending_seller_approval",
+                "booked": 0,
+                "failed": [],
+                "pending_seller_approval": [
+                    {"product_id": "prod-1", "quote_id": "q-1", "approval_id": "apr-9"}
+                ],
+            }
+        )
+        assert "Booking failed" not in out
+        assert "Waiting for seller approval" in out
+        assert "q-1" in out and "apr-9" in out
+
+    def test_mixed_result_lists_held_bookings_after_success(self):
+        out = self._render(
+            {
+                "status": "success",
+                "booked": 1,
+                "total_impressions": 1000,
+                "total_cost": 10.0,
+                "pending_seller_approval": [
+                    {"product_id": "prod-2", "quote_id": "q-2", "approval_id": "apr-2"}
+                ],
+            }
+        )
+        assert "Bookings Executed Successfully" in out
+        assert "Pending seller approval (1)" in out
+        assert "q-2" in out
