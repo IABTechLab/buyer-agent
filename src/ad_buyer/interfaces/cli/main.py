@@ -257,10 +257,39 @@ def _show_booking_result(result: dict, booked_lines: list | None = None) -> None
                 )
             console.print(deals)
     else:
-        console.print(f"[red]Booking failed:[/red] {result.get('error', 'Unknown error')}")
+        failures = result.get("failed") or []
+        if result.get("error"):
+            console.print(f"[red]Booking failed:[/red] {result['error']}")
+        elif failures:
+            # The reasons are listed per line below.
+            console.print("[red]Booking failed.[/red]")
+        else:
+            console.print("[red]Booking failed:[/red] Unknown error")
     for failure in result.get("failed") or []:
-        detail = failure.get("error") or failure.get("details")
-        console.print(f"[red]Not booked:[/red] {failure.get('product_id', '')}: {detail}")
+        console.print(
+            f"[red]Not booked:[/red] {failure.get('product_id', '')}: {_failure_reason(failure)}"
+        )
+
+
+def _failure_reason(failure: dict) -> str:
+    """Readable reason for a line that wasn't booked.
+
+    A line can carry one ``error``, or ``details``: the orchestrator's
+    per-seller failures (``seller_id``, ``error``, ``error_code``).
+    """
+    if failure.get("error"):
+        return str(failure["error"])
+    details = failure.get("details")
+    if not isinstance(details, list):
+        return str(details) if details else "unknown reason"
+    reasons = []
+    for d in details:
+        if not isinstance(d, dict):
+            reasons.append(str(d))
+            continue
+        reason = str(d.get("error") or d.get("error_code") or "unknown reason")
+        reasons.append(f"{d['seller_id']}: {reason}" if d.get("seller_id") else reason)
+    return "; ".join(reasons) or "unknown reason"
 
 
 @app.command()

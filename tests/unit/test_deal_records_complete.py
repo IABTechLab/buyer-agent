@@ -226,3 +226,51 @@ class TestCliBook:
         monkeypatch.setattr(cli, "settings", SimpleNamespace(database_url=f"sqlite:///{db}"))
         assert isinstance(cli._open_deal_store(), DealStore)
         assert pathlib.Path(db).exists()
+
+
+class TestCliFailureOutput:
+    """`book` explains failed lines in readable text."""
+
+    def _output(self, result):
+        from rich.console import Console
+
+        from ad_buyer.interfaces.cli import main as cli
+
+        console = Console(record=True, width=200)
+        original = cli.console
+        cli.console = console
+        try:
+            cli._show_booking_result(result)
+        finally:
+            cli.console = original
+        return console.export_text()
+
+    def test_reasons_replace_unknown_error(self):
+        out = self._output(
+            {"status": "failed", "failed": [{"product_id": "prod-1", "error": "seller timeout"}]}
+        )
+        assert "Unknown error" not in out
+        assert "Booking failed." in out
+        assert "Not booked: prod-1: seller timeout" in out
+
+    def test_orchestrator_details_are_readable(self):
+        out = self._output(
+            {
+                "status": "failed",
+                "failed": [
+                    {
+                        "product_id": "prod-2",
+                        "details": [
+                            {"seller_id": "seller-a", "quote_id": "q1", "error": "quote expired"},
+                            {"error": "no viable quotes from any seller"},
+                        ],
+                    }
+                ],
+            }
+        )
+        expected = "seller-a: quote expired; no viable quotes from any seller"
+        assert f"Not booked: prod-2: {expected}" in out
+        assert "{" not in out and "quote_id" not in out
+
+    def test_no_reasons_still_says_unknown(self):
+        assert "Booking failed: Unknown error" in self._output({"status": "failed"})
