@@ -1050,6 +1050,144 @@ class DealBookingFlow(Flow[BookingState]):
 
         return self._execute_bookings()
 
+    def _record_seller_deal(
+        self,
+        rec: ProductRecommendation,
+        deal: Any,
+        seller_id: str | None,
+        store_deal_id: str | None,
+    ) -> BookedLine:
+        """Record a seller-issued deal as a booked line, persist it, emit the event."""
+        # Confirmed terms from the seller's 201 DealResponse take
+        # precedence over the researched estimates.
+        impressions = deal.terms.impressions or rec.impressions
+        final_cpm = deal.pricing.final_cpm
+        cost = (
+            round(impressions * final_cpm / 1000.0, 2)
+            if final_cpm is not None and impressions
+            else rec.cost
+        )
+        rationale = self._pricing_rationale(deal.pricing.base_cpm, final_cpm)
+        booked = BookedLine(
+            deal_id=deal.deal_id,
+            quote_id=deal.quote_id,
+            product_id=rec.product_id,
+            product_name=rec.product_name,
+            channel=rec.channel,
+            impressions=impressions,
+            cpm=final_cpm,
+            cost=cost,
+            booking_status=deal.status or "booked",
+            booked_at=datetime.now(UTC),
+            seller_id=seller_id,
+            rationale=rationale,
+        )
+        self.state.booked_lines.append(booked)
+
+        # Persist booking record and update deal status
+        if store_deal_id:
+            self._persist_booking(store_deal_id, booked)
+            self._persist_deal_status(store_deal_id, "booked")
+
+        # Emit deal.booked event keyed by the seller-issued deal id
+        emit_event_sync(
+            EventType.DEAL_BOOKED,
+            flow_type="deal_booking",
+            deal_id=deal.deal_id,
+            payload={
+                "deal_id": deal.deal_id,
+                "quote_id": deal.quote_id,
+                "product_id": rec.product_id,
+                "channel": rec.channel,
+                "impressions": impressions,
+                "cost": cost,
+                "final_cpm": final_cpm,
+                "rationale": rationale,
+            },
+        )
+        return booked
+
+    def _fail_unconfirmed(
+        self,
+        rec: ProductRecommendation,
+        entry: dict[str, Any],
+        failed_bookings: list[dict[str, Any]],
+        store_deal_id: str | None,
+        reason: str | None = None,
+    ) -> None:
+        """Report a line whose booking is unconfirmed (it stays retryable)."""
+        reason = reason or (
+            f"booking outcome unknown for quote {entry.get('quote_id')} "
+            f"({entry.get('error', 'no answer')}); the seller may have booked it. "
+            "A retried approval confirms it with the same idempotency key."
+        )
+        msg = f"Booking unconfirmed for {rec.product_id}: {reason}"
+        logger.warning(msg)
+        self.state.errors.append(msg)
+        failed_bookings.append(
+            {
+                "product_id": rec.product_id,
+                "error": reason,
+                "error_code": "booking_outcome_unknown",
+                "quote_id": entry.get("quote_id"),
+            }
+        )
+        if store_deal_id:
+            self._persist_deal_status(store_deal_id, "failed")
+
+    def _confirm_unconfirmed(
+        self,
+        recs: list[ProductRecommendation],
+        failed_bookings: list[dict[str, Any]],
+    ) -> list[ProductRecommendation]:
+        """Confirm unconfirmed bookings by replaying them; return lines to re-quote.
+
+        - ``booked``: recorded as a booked line (the seller's original deal,
+          or the booking made now). The entry is cleared.
+        - ``not_booked``: the seller says no deal exists under that key, so
+          the entry is cleared and the line is returned for a normal quote.
+        - ``unknown`` / ``error``: stays unconfirmed; reported as failed so
+          the job remains retryable.
+        - ``already_booked``: a deal exists that the buyer can't read (the
+          seller's idempotency record expired). Stays unconfirmed, so a
+          retry never re-quotes it; reported for reconciliation.
+        """
+        orchestrator = self._get_orchestrator()
+        entries = [self.state.unconfirmed_bookings[rec.product_id] for rec in recs]
+
+        async def _confirm_all() -> list[dict[str, Any]]:
+            return [await orchestrator.confirm_unconfirmed_booking(e) for e in entries]
+
+        outcomes = run_async(_confirm_all())
+        requote: list[ProductRecommendation] = []
+        for rec, entry, outcome in zip(recs, entries, outcomes, strict=True):
+            store_deal_id = getattr(rec, "_store_deal_id", None)
+            status = outcome.get("status")
+            if status == "booked":
+                del self.state.unconfirmed_bookings[rec.product_id]
+                self._record_seller_deal(
+                    rec, outcome["deal"], entry.get("seller_id"), store_deal_id
+                )
+            elif status == "not_booked":
+                del self.state.unconfirmed_bookings[rec.product_id]
+                requote.append(rec)
+            elif status == "already_booked":
+                self._fail_unconfirmed(
+                    rec,
+                    entry,
+                    failed_bookings,
+                    store_deal_id,
+                    reason=(
+                        f"seller reports quote {entry.get('quote_id')} already booked, but "
+                        "the deal can't be read back; reconcile with the seller. It is "
+                        "not re-quoted."
+                    ),
+                )
+            else:
+                entry["error"] = outcome.get("error", entry.get("error"))
+                self._fail_unconfirmed(rec, entry, failed_bookings, store_deal_id)
+        return requote
+
     def _booked_product_ids(self) -> set[str]:
         """Products already booked by an earlier approval of this flow."""
         return {line.product_id for line in self.state.booked_lines if line.product_id}
@@ -1216,6 +1354,17 @@ class DealBookingFlow(Flow[BookingState]):
                 },
             )
 
+        # A line whose earlier booking never got an answer is confirmed by
+        # replaying that booking (same request, same idempotency key), never
+        # re-quoted: a new quote and key could book a second deal.
+        unconfirmed_ids = set(self.state.unconfirmed_bookings)
+        to_confirm = [rec for rec in seller_recs if rec.product_id in unconfirmed_ids]
+        if to_confirm:
+            requote = self._confirm_unconfirmed(to_confirm, failed_bookings)
+            seller_recs = [
+                rec for rec in seller_recs if rec.product_id not in unconfirmed_ids
+            ] + requote
+
         # Real handoff to the multi-seller execution engine. `run_async`
         # bridges this synchronous approval entry point (CLI/API/chat) to
         # the async orchestrator.
@@ -1234,6 +1383,14 @@ class DealBookingFlow(Flow[BookingState]):
                 continue
 
             booked_deals = result.selection.booked_deals
+            unconfirmed = getattr(result.selection, "unconfirmed_bookings", None) or []
+            if not booked_deals and unconfirmed:
+                # No answer came back: the seller may have booked. Keep the
+                # request + key so a retry confirms it, never re-quotes.
+                entry = {"product_id": rec.product_id, **unconfirmed[0]}
+                self.state.unconfirmed_bookings[rec.product_id] = entry
+                self._fail_unconfirmed(rec, entry, failed_bookings, store_deal_id)
+                continue
             if not booked_deals:
                 # Orchestrator ran but no seller issued a deal (no sellers,
                 # no viable quotes, or every booking attempt failed).
@@ -1254,52 +1411,8 @@ class DealBookingFlow(Flow[BookingState]):
                 if qr.quote is not None
             }
             for deal in booked_deals:
-                # Confirmed terms from the seller's 201 DealResponse take
-                # precedence over the researched estimates.
-                impressions = deal.terms.impressions or rec.impressions
-                final_cpm = deal.pricing.final_cpm
-                cost = (
-                    round(impressions * final_cpm / 1000.0, 2)
-                    if final_cpm is not None and impressions
-                    else rec.cost
-                )
-                rationale = self._pricing_rationale(deal.pricing.base_cpm, final_cpm)
-                booked = BookedLine(
-                    deal_id=deal.deal_id,
-                    quote_id=deal.quote_id,
-                    product_id=rec.product_id,
-                    product_name=rec.product_name,
-                    channel=rec.channel,
-                    impressions=impressions,
-                    cpm=final_cpm,
-                    cost=cost,
-                    booking_status=deal.status or "booked",
-                    booked_at=datetime.now(UTC),
-                    seller_id=quote_seller_ids.get(deal.quote_id or ""),
-                    rationale=rationale,
-                )
-                self.state.booked_lines.append(booked)
-
-                # Persist booking record and update deal status
-                if store_deal_id:
-                    self._persist_booking(store_deal_id, booked)
-                    self._persist_deal_status(store_deal_id, "booked")
-
-                # Emit deal.booked event keyed by the seller-issued deal id
-                emit_event_sync(
-                    EventType.DEAL_BOOKED,
-                    flow_type="deal_booking",
-                    deal_id=deal.deal_id,
-                    payload={
-                        "deal_id": deal.deal_id,
-                        "quote_id": deal.quote_id,
-                        "product_id": rec.product_id,
-                        "channel": rec.channel,
-                        "impressions": impressions,
-                        "cost": cost,
-                        "final_cpm": final_cpm,
-                        "rationale": rationale,
-                    },
+                self._record_seller_deal(
+                    rec, deal, quote_seller_ids.get(deal.quote_id or ""), store_deal_id
                 )
 
         booked_now = len(self.state.booked_lines) - booked_before

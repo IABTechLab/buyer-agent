@@ -148,6 +148,14 @@ class BookingState(BaseModel):
     # Booked lines
     booked_lines: list[BookedLine] = Field(default_factory=list, alias="bookedLines")
 
+    # Bookings whose answer never came back (timeouts): the seller may have
+    # booked. Keyed by product_id; each keeps the request and idempotency key
+    # sent, so a retried approval confirms it by replaying exactly that
+    # request instead of re-quoting (which could book a second deal).
+    unconfirmed_bookings: dict[str, dict[str, Any]] = Field(
+        default_factory=dict, alias="unconfirmedBookings"
+    )
+
     # Execution tracking
     execution_status: ExecutionStatus = Field(
         default=ExecutionStatus.INITIALIZED, alias="executionStatus"

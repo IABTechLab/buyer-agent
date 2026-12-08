@@ -111,7 +111,7 @@ curl http://localhost:8001/bookings/a1b2c3d4-5678-90ab-cdef-1234567890ab
 
 ## POST /bookings/{job_id}/approve
 
-Approve specific product recommendations for booking. Valid when the job status is `awaiting_approval`, or to retry an approval that ended `failed` or `partially_booked`. Lines already booked by an earlier approval are not booked again.
+Approve specific product recommendations for booking. Valid when the job status is `awaiting_approval`, or to retry an approval that ended `failed` or `partially_booked`. Lines already booked by an earlier approval are not booked again. A line whose booking got no answer is confirmed, not re-quoted (see `approve-all`).
 
 ### Request Body --- `ApprovalRequest`
 
@@ -144,6 +144,8 @@ curl -X POST http://localhost:8001/bookings/a1b2c3d4-.../approve \
 ## POST /bookings/{job_id}/approve-all
 
 Approve all pending recommendations for booking. Valid when the job status is `awaiting_approval`, or to retry an approval that ended `failed` or `partially_booked`. Lines already booked by an earlier approval are not booked again.
+
+A line whose booking got no answer from the seller (every attempt timed out, or a gateway error) is reported in `failed` with `error_code: "booking_outcome_unknown"`: the seller may have booked it. A retry does not re-quote that line. It re-sends the same booking with the same idempotency key, so the seller returns the deal it booked (or books it now). If the seller answers that the quote is already booked but can't return the deal, the line stays failed and must be reconciled with the seller; it is never booked a second time.
 
 ### Response
 

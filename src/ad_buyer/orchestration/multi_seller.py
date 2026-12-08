@@ -44,7 +44,7 @@ from ..clients.capability_client import (
     CapabilityDiscoveryResult,
 )
 from ..clients.contract_mappers import _money_from_float
-from ..clients.deals_client import DealsClientError
+from ..clients.deals_client import DealBookingOutcomeUnknown, DealsClientError
 from ..clients.sgp_client import SGPClient
 from ..events.models import Event, EventType
 from ..models.audience_plan import AudiencePlan, AudienceStrictness
@@ -381,6 +381,12 @@ class DealSelection:
             `degrade_plan_for_seller` fired during a retry-on-rejection.
             Keyed by quote_id; absent when the original plan booked
             cleanly. Surfaced into the audit-trail surface (proposal §13a).
+        unconfirmed_bookings: Bookings whose answer never came back
+            (``DealBookingOutcomeUnknown``): the seller may have booked.
+            Each keeps the request and ``idempotency_key`` sent, so
+            ``confirm_unconfirmed_booking`` can replay it; re-quoting
+            instead could book a second deal. Each takes a deal slot and
+            reserves its minimum spend, like a booked deal.
     """
 
     booked_deals: list[DealResponse]
@@ -389,6 +395,7 @@ class DealSelection:
     remaining_budget: float
     incompatible_sellers: list[str] = field(default_factory=list)
     degradation_logs: dict[str, DegradationLog] = field(default_factory=dict)
+    unconfirmed_bookings: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -1770,11 +1777,13 @@ class MultiSellerOrchestrator:
         failed_bookings: list[dict[str, Any]] = []
         incompatible_sellers: list[str] = []
         degradation_logs: dict[str, DegradationLog] = {}
+        unconfirmed_bookings: list[dict[str, Any]] = []
         remaining_budget = budget
         total_spend = 0.0
 
         for nq in ranked_quotes:
-            if len(booked_deals) >= count:
+            # An unconfirmed booking may be a deal already, so it takes a slot.
+            if len(booked_deals) + len(unconfirmed_bookings) >= count:
                 break
 
             # Skip if minimum spend exceeds remaining budget
@@ -1849,6 +1858,33 @@ class MultiSellerOrchestrator:
                     deal_cpm_display,
                 )
 
+            except DealBookingOutcomeUnknown as unknown:
+                # No answer came back: the seller may have booked. Keep the
+                # exact request and key so the booking can be confirmed by
+                # replaying it, and don't book another seller in its place.
+                reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                remaining_budget -= reserved
+                unconfirmed_bookings.append(
+                    {
+                        "quote_id": nq.quote_id,
+                        "seller_id": nq.seller_id,
+                        "seller_url": seller_url,
+                        "idempotency_key": unknown.idempotency_key,
+                        "booking_request": unknown.booking_request.model_dump(
+                            mode="json", exclude_none=True
+                        ),
+                        "reserved_spend": reserved,
+                        "error": str(unknown),
+                    }
+                )
+                logger.warning(
+                    "Booking of quote %s with seller %s is unconfirmed (%s); it will be "
+                    "confirmed with the same idempotency key, never re-quoted",
+                    nq.quote_id,
+                    nq.seller_id,
+                    unknown.error_code,
+                )
+
             except _SellerIncompatibleForCampaign as exc:
                 # Audience-plan negotiation exhausted -- the seller stays in the
                 # ranked list for other campaigns but is marked incompatible
@@ -1891,7 +1927,61 @@ class MultiSellerOrchestrator:
             remaining_budget=remaining_budget,
             incompatible_sellers=incompatible_sellers,
             degradation_logs=degradation_logs,
+            unconfirmed_bookings=unconfirmed_bookings,
         )
+
+    async def confirm_unconfirmed_booking(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Find out whether an unconfirmed booking became a deal.
+
+        Re-posts the exact request with the SAME ``idempotency_key``. The
+        seller dedupes on the key before it checks the quote, so:
+
+        - ``booked``: it had booked (the original deal is returned), or it
+          hadn't and books it now; ``deal`` holds the DealResponse. Either
+          way there is exactly one deal for the quote.
+        - ``unknown``: still no answer; try again later. Never re-quote.
+        - ``already_booked``: 409 ``quote_already_booked`` without a replay
+          (the key's record expired): a deal exists that the buyer can't
+          read. Never re-quote; reconcile with the seller.
+        - ``not_booked``: the seller answered that the quote can't be
+          booked (404 / 410 / 400), so no deal exists under this key and
+          the line can be re-quoted.
+        - ``error``: any other answer (auth, conflict, connection); keep it
+          unconfirmed and try again.
+
+        Args:
+            entry: An entry from ``DealSelection.unconfirmed_bookings``.
+        """
+        outcome: dict[str, Any] = {"quote_id": entry["quote_id"]}
+        client = self._client_for_booking(entry["seller_url"])
+        request = DealBookingRequest.model_validate(entry["booking_request"])
+        try:
+            deal = await client.book_deal(request, idempotency_key=entry["idempotency_key"])
+        except DealBookingOutcomeUnknown as exc:
+            outcome.update(status="unknown", error_code=exc.error_code, error=str(exc))
+            return outcome
+        except DealsClientError as exc:
+            if exc.status_code == 409 and exc.error_code == "quote_already_booked":
+                status = "already_booked"
+            elif exc.status_code in (400, 404, 410):
+                status = "not_booked"
+            else:
+                status = "error"
+            outcome.update(status=status, error_code=exc.error_code, error=str(exc))
+            return outcome
+
+        outcome.update(status="booked", deal=deal)
+        await self._emit(
+            EventType.DEAL_BOOKED,
+            payload={
+                "deal_id": deal.deal_id,
+                "quote_id": entry["quote_id"],
+                "seller_id": entry.get("seller_id", ""),
+                "deal_type": deal.deal_type,
+                "final_cpm": deal.pricing.final_cpm,
+            },
+        )
+        return outcome
 
     # ------------------------------------------------------------------
     # Internal: retry-on-audience_plan_unsupported wrapper around book_deal
@@ -2002,6 +2092,9 @@ class MultiSellerOrchestrator:
         )
         try:
             deal = await client.book_deal(retry_request)
+        except DealBookingOutcomeUnknown:
+            # Not a rejection: the seller may have booked the degraded plan.
+            raise
         except DealsClientError as retry_exc:
             # The retry failed too. Per scope: mark seller incompatible for
             # this campaign so the higher-level error path can route around
