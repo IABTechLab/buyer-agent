@@ -74,6 +74,63 @@ class TestBudget:
     def test_only_a_price_is_no_budget(self):
         assert _parse("Display at $12 CPM in Q1 2027")["budget"] is None
 
+    @pytest.mark.parametrize(
+        "prompt,expected",
+        [
+            # Unit prices in other forms are not the budget.
+            ("$15 CPMs, $200k total, Q1 2027", 200_000),
+            ("$15/CPM, total $200k, Q1 2027", 200_000),
+            ("$15CPM with $200k", 200_000),
+            ("pay $15 per thousand, $200k total", 200_000),
+            ("pay $15 per mille, $200k total", 200_000),
+            # Same, with no "total"/"budget" label to lean on.
+            ("$15 CPMs on a $200k campaign", 200_000),
+            ("$15/CPM on a $200k campaign", 200_000),
+            ("$15 per thousand for a $200k campaign", 200_000),
+            # The labelled amount wins over other money in the prompt.
+            ("Last quarter we spent $80k; budget $100k for Q1 2027", 100_000),
+            # Thousands groups other than commas.
+            ("Budget: 250 000 for sports fans in Q1 2027", 250_000),
+            ("budget 1.250.000 for Q2", 1_250_000),
+            # A rate next to a stated total doesn't hide it.
+            ("budget $100k, about $50 per day", 100_000),
+            # Currency code or word after the amount.
+            ("$250,000 USD budget", 250_000),
+            ("250000 dollars budget", 250_000),
+            ("Spend 300k on CTV in Q1 2027", 300_000),
+            # Volumes and other amounts next to the budget.
+            ("Q1 2027 campaign, $200k total, 2,000,000 impressions", 200_000),
+            ("budget $100k with 12 500 impressions", 100_000),
+        ],
+    )
+    def test_review_prompts_read_the_real_budget(self, prompt, expected):
+        brief = _parse(prompt)
+        assert brief["budget"] == expected
+        assert "parse_errors" not in brief
+
+    @pytest.mark.parametrize(
+        "prompt,reason",
+        [
+            # 250 or 250,000? Ask rather than plan a thousandth of it.
+            ("budget 250.000 for Q1 2027", "Can't tell what amount 250.000 is"),
+            ("budget $1,5 million", "Can't tell what amount"),
+            ("Plan a €250,000 CTV campaign", "Only USD budgets are supported"),
+            ("budget of EUR 250k", "the request gives EUR 250k"),
+            ("Plan a £80k push", "Only USD"),
+            ("spend $50 per day for Q1", "rate ($50 per day) but no total budget"),
+            ("$5k/week in Q1 2027", "rate ($5k/week)"),
+            (
+                "Plan a $100k campaign, $50k for CTV and $50k for display",
+                "more than one amount",
+            ),
+            ("$80k or $120k depending on results", "Say which is the budget"),
+        ],
+    )
+    def test_unclear_budget_is_asked_not_guessed(self, prompt, reason):
+        brief = _parse(prompt)
+        assert brief["budget"] is None
+        assert reason in brief["parse_errors"][0]
+
 
 class TestFlight:
     @pytest.mark.parametrize(
@@ -109,10 +166,16 @@ class TestFlight:
         assert brief["start_date"] == "2027-01-01"  # the default, not May
         assert brief["assumptions"]
 
-    def test_reversed_date_range_is_ignored(self):
+    def test_reversed_date_range_is_refused_not_replaced(self):
         brief = _parse("$5K from 2027-03-31 to 2027-02-01")
-        assert brief["start_date"] == "2027-01-01"
-        assert brief["assumptions"]
+        assert brief["start_date"] is None
+        assert brief["assumptions"] == []  # no default flight assumed
+        assert "ends before it starts" in brief["parse_errors"][0]
+
+    def test_invalid_iso_date_is_refused_not_a_crash(self):
+        brief = _parse("$5K from 2027-02-30 to 2027-03-31")
+        assert brief["start_date"] is None
+        assert "doesn't exist" in brief["parse_errors"][0]
 
 
 class TestEndedFlight:
@@ -169,6 +232,25 @@ class TestRunCampaignPlanBudget:
         assert result["status"] == "validation_failed"
         assert result["total_budget"] is None
         assert "budget" in result["errors"][0].lower()
+        assert result["approval_required"] is True
+
+    @pytest.mark.parametrize(
+        "prompt,reason",
+        [
+            ("budget 250.000 for Q1 2027", "Can't tell what amount"),
+            ("Plan a €250,000 CTV campaign", "Only USD"),
+            ("spend $50 per day for Q1", "no total budget"),
+            ("$250K from 2027-02-30 to 2027-03-31", "doesn't exist"),
+            ("$250K from 2027-03-01 to 2027-02-01", "ends before it starts"),
+        ],
+    )
+    def test_unreadable_request_is_refused_with_the_reason(self, prompt, reason):
+        with patch("ad_buyer.flows.deal_booking_flow.DealBookingFlow") as flow_cls:
+            result = run_campaign_plan(prompt)
+
+        flow_cls.assert_not_called()
+        assert result["status"] == "validation_failed"
+        assert reason in result["errors"][0]
         assert result["approval_required"] is True
 
     @pytest.mark.parametrize("budget", [0, -5, None, "abc"])

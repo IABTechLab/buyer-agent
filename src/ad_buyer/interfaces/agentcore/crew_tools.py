@@ -28,28 +28,58 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-_AMOUNT = r"(\d[\d,]*(?:\.\d+)?)\s*(k|mm|m|million|thousand)?\b"
+# A number as written: comma, space or dot thousands groups ("250,000",
+# "250 000", "1.250.000"), or a plain number with an optional decimal part.
+_NUMBER = r"\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d+)?(?!\d)|\d+(?:[.,]\d+)?"
 _MULTIPLIERS = {
     "k": 1_000,
     "thousand": 1_000,
     "m": 1_000_000,
     "mm": 1_000_000,
     "million": 1_000_000,
+    "bn": 1_000_000_000,
+    "billion": 1_000_000_000,
 }
-_BUDGET_PATTERNS = (
-    # "$250,000", "$2.5K", "$1.5 million"
-    re.compile(r"\$\s*" + _AMOUNT, re.IGNORECASE),
-    # "budget of 250k", "spend: $40,000", "budget is 1.2M"
-    re.compile(r"\b(?:budget|spend)\s*(?:of|is|:)?\s*(?:usd\s*)?\$?\s*" + _AMOUNT, re.IGNORECASE),
-    # "500k budget", "75,000 USD budget"
-    re.compile(_AMOUNT + r"\s*(?:usd\s+|dollars?\s+)?budget\b", re.IGNORECASE),
+_AMOUNT_RE = re.compile(
+    r"(?<![\w.,])(" + _NUMBER + r")(?:\s*(k|mm|m|bn|million|thousand|billion)\b)?",
+    re.IGNORECASE,
 )
-# A unit price is not a budget: "$12 CPM" (price word after the amount) or
-# "CPM up to $15" (price word shortly before it, with no budget/spend word
-# in between).
-_PRICE_UNIT = r"\b(?:e?cpm|cpcv|cpc|cpa|cpv)\b"
-_PRICE_AFTER = re.compile(r"\s*" + _PRICE_UNIT, re.IGNORECASE)
+_CURRENCY_CODES = "usd|eur|gbp|cad|aud|jpy|inr|chf|cny|sek|nok|dkk|nzd|sgd|hkd|mxn|brl|zar"
+_CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₹": "INR"}
+_CURRENCY_WORDS = {"dollar": "USD", "dollars": "USD", "euro": "EUR", "euros": "EUR"}
+_CURRENCY_BEFORE = re.compile(r"(?:([$€£¥₹])|\b(" + _CURRENCY_CODES + r"))\s*$", re.IGNORECASE)
+_CURRENCY_AFTER = re.compile(
+    r"^\s*(?:\b(" + _CURRENCY_CODES + r")\b|(dollars?|euros?)\b)", re.IGNORECASE
+)
+# "budget of", "spend:", "total", optionally with a currency in between.
+_LABEL_BEFORE = re.compile(
+    r"\b(?:budget|spend|total)\s*(?:of|is|=|:)?\s*(?:[$€£¥₹]|\b(?:"
+    + _CURRENCY_CODES
+    + r")\b)?\s*$",
+    re.IGNORECASE,
+)
+_LABEL_AFTER = re.compile(r"^\s*(?:budget|total)\b", re.IGNORECASE)
+# A unit price is not a budget: "$12 CPM", "$15 CPMs", "$15/CPM",
+# "$15 per thousand" (after the amount), or "CPM up to $15" (shortly
+# before it, with no budget/spend word in between).
+_PRICE_UNIT = r"\b(?:e?cpm|cpcv|cpc|cpa|cpv)s?\b"
+_PRICE_AFTER = re.compile(
+    r"^\s*(?:(?:/|per|a)\s*)?(?:" + _PRICE_UNIT + r"|(?:thousand|mille|1,?000)\b)",
+    re.IGNORECASE,
+)
 _PRICE_BEFORE = re.compile(_PRICE_UNIT + r"(?:(?!budget|spend)[^$\d]){0,15}\$?\s*$", re.IGNORECASE)
+# A rate per period is not the total: "$50 per day", "$5k/week", "$1,000 a month".
+_RATE_AFTER = re.compile(
+    r"^\s*(?:(?:/|per|a|an|each)\s*(?:day|week|month|year|quarter|hour)\b"
+    r"|(?:daily|weekly|monthly|yearly|annually)\b)",
+    re.IGNORECASE,
+)
+# An amount of something else: volume, time, people, percentages.
+_OTHER_UNIT_AFTER = re.compile(
+    r"^\s*(?:%|(?:impressions?|imps?|views?|plays?|spots?|grps?|weeks?|days?|months?|"
+    r"years?|hours?|users?|people|households?|sellers?|deals?|percent)\b)",
+    re.IGNORECASE,
+)
 _ISO_DATE = r"(\d{4}-\d{2}-\d{2})"
 _DATE_RANGE = re.compile(_ISO_DATE + r"\s*(?:to|through|until|-|–|—)\s*" + _ISO_DATE, re.IGNORECASE)
 _QUARTER = re.compile(r"\bQ([1-4])(?:\s*(?:FY\s*)?'?(\d{4}|\d{2})\b)?", re.IGNORECASE)
@@ -66,27 +96,135 @@ _MONTH_AFTER_PREP = re.compile(
 )
 
 
-def _parse_budget(prompt: str) -> float | None:
-    """The budget stated in the prompt, or None when it doesn't state one.
+def _number_value(text: str) -> float | None:
+    """The value of a number as written, or None when it's ambiguous.
 
-    Only amounts marked as money count: a ``$`` sign, or the word budget or
-    spend next to the number. "500k impressions" is not a budget, and
-    neither is a unit price such as "$12 CPM" or "CPM up to $15".
+    Unambiguous: comma thousands ("250,000", "1,250,000.50"), space
+    thousands ("250 000"), two or more dot groups ("1.250.000"), and plain
+    decimals ("2.5", "12.75"). Ambiguous, so the buyer is asked: a single
+    dot group ("250.000" is 250 or 250,000) and a decimal comma ("1,5").
     """
-    for pattern in _BUDGET_PATTERNS:
-        # Only a bare "$" amount can be a price named just before it; an
-        # amount next to the word budget or spend is the budget.
-        bare_dollar = pattern is _BUDGET_PATTERNS[0]
-        for m in pattern.finditer(prompt):
-            if _PRICE_AFTER.match(prompt, m.end()):
-                continue
-            if bare_dollar and _PRICE_BEFORE.search(prompt, 0, m.start(1)):
-                continue
-            amount = float(m.group(1).replace(",", ""))
-            amount *= _MULTIPLIERS.get((m.group(2) or "").lower(), 1)
-            if amount > 0:
-                return amount
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", text):
+        return float(text.replace(",", ""))
+    if re.fullmatch(r"\d{1,3}(?: \d{3})+", text):
+        return float(text.replace(" ", ""))
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3}){2,}(?:,\d+)?", text):
+        return float(text.replace(".", "").replace(",", "."))
+    if re.fullmatch(r"\d+", text):
+        return float(text)
+    if re.fullmatch(r"\d+\.\d+", text) and not re.fullmatch(r"\d{1,3}\.\d{3}", text):
+        return float(text)
     return None
+
+
+def _price_named_before(prompt: str, pos: int) -> bool:
+    """True for "CPM up to $15": a price word just before, not owned by another amount.
+
+    In "$15 CPMs on a $200k campaign" the CPM belongs to $15, so $200k is
+    not a price.
+    """
+    m = _PRICE_BEFORE.search(prompt, 0, pos)
+    if m is None:
+        return False
+    return not re.search(r"\d\s*[kKmM]?\s*(?:/\s*|per\s+)?$", prompt[: m.start()])
+
+
+def _money_amounts(prompt: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Every money amount in the prompt that could be the budget, plus rates.
+
+    Money means a currency (symbol, ISO code, "dollars") or the word budget,
+    spend or total next to the number. Unit prices ("$12 CPM", "$15/CPM",
+    "$15 per thousand", "CPM up to $15"), amounts of something else ("500k
+    impressions", "4 weeks") and rates per period ("$50 per day") are left
+    out; rates are returned separately so a refusal can name them.
+    """
+    amounts: list[dict[str, Any]] = []
+    rates: list[str] = []
+    for m in _AMOUNT_RE.finditer(prompt):
+        before, after = prompt[: m.start()], prompt[m.end() :]
+        sym = _CURRENCY_BEFORE.search(before)
+        code_after = _CURRENCY_AFTER.match(after)
+        currency = None
+        if sym:
+            currency = _CURRENCY_SYMBOLS.get(sym.group(1) or "") or (sym.group(2) or "").upper()
+        elif code_after:
+            word = (code_after.group(2) or "").lower()
+            currency = (code_after.group(1) or "").upper() or _CURRENCY_WORDS.get(word)
+        rest = after[code_after.end() :] if code_after else after
+        labelled = bool(_LABEL_BEFORE.search(before) or _LABEL_AFTER.match(rest))
+        if not (currency or labelled):
+            continue
+        # The amount as written in the prompt, with its currency.
+        text = prompt[sym.start() if sym else m.start() : m.end()].strip()
+        if code_after:
+            text = prompt[m.start() : m.end() + code_after.end()].strip()
+        if _PRICE_AFTER.match(rest) or _OTHER_UNIT_AFTER.match(rest):
+            continue
+        if not labelled and _price_named_before(prompt, m.start()):
+            continue
+        rate = _RATE_AFTER.match(rest)
+        if rate:
+            rest_start = m.end() + (code_after.end() if code_after else 0)
+            start = sym.start() if sym else m.start()
+            rates.append(prompt[start : rest_start + rate.end()].strip())
+            continue
+        value = _number_value(m.group(1))
+        if value is not None:
+            value *= _MULTIPLIERS.get((m.group(2) or "").lower(), 1)
+        amounts.append(
+            {
+                "text": text,
+                "value": value,
+                "currency": currency or "USD",
+                "labelled": labelled,
+            }
+        )
+    return amounts, rates
+
+
+def _parse_budget_detail(prompt: str) -> tuple[float | None, str | None]:
+    """The budget stated in the prompt, or why it can't be read: ``(budget, error)``.
+
+    The amount labelled budget/spend/total wins over other money amounts.
+    When it's still unclear which amount is the budget, the amount is
+    written ambiguously, or it isn't in USD, the buyer is asked instead of
+    a budget being guessed. ``(None, None)`` means no budget was stated.
+    """
+    amounts, rates = _money_amounts(prompt)
+    pool = [a for a in amounts if a["labelled"]] or amounts
+    if not pool:
+        if rates:
+            return None, (
+                f"The request gives a rate ({', '.join(rates)}) but no total budget. "
+                'Say the total to spend, for example "$250K total".'
+            )
+        return None, None
+    unclear = [a["text"] for a in pool if a["value"] is None]
+    if unclear:
+        return None, (
+            f"Can't tell what amount {', '.join(unclear)} is. Write the budget with "
+            'comma thousands, for example "250,000" or "$250K".'
+        )
+    foreign = [a["text"] for a in pool if a["currency"] != "USD"]
+    if foreign:
+        return None, (
+            f"Only USD budgets are supported here; the request gives {', '.join(foreign)}. "
+            "Restate the budget in USD."
+        )
+    values = sorted({a["value"] for a in pool if a["value"] and a["value"] > 0})
+    if not values:
+        return None, None
+    if len(values) > 1:
+        return None, (
+            f"The request gives more than one amount ({', '.join(a['text'] for a in pool)}). "
+            'Say which is the budget, for example "budget $250K".'
+        )
+    return values[0], None
+
+
+def _parse_budget(prompt: str) -> float | None:
+    """The budget stated in the prompt, or None (see ``_parse_budget_detail``)."""
+    return _parse_budget_detail(prompt)[0]
 
 
 def _month_end(year: int, month: int) -> date:
@@ -109,18 +247,34 @@ def _upcoming(start: date, end: date, today: date, year_given: bool) -> tuple[da
 
 
 def _parse_flight(prompt: str, today: date) -> tuple[date, date] | None:
-    """The flight stated in the prompt, or None when it doesn't state one.
+    """The flight stated in the prompt, or None (see ``_parse_flight_detail``)."""
+    return _parse_flight_detail(prompt, today)[0]
+
+
+def _parse_flight_detail(prompt: str, today: date) -> tuple[tuple[date, date] | None, str | None]:
+    """The flight stated in the prompt, or why it can't be used: ``(flight, error)``.
 
     Understands an ISO date range ("2027-02-01 to 2027-03-31"), a quarter
     with or without a year ("Q1 2027", "Q1'27", "Q3"), and a month with or
     without a year ("March 2027", "in June"). Without a year, the next
-    quarter or month that hasn't ended is used.
+    quarter or month that hasn't ended is used. An ISO range with an
+    invalid date, or that ends before it starts, is refused with a reason
+    rather than replaced with a default. ``(None, None)``: no flight stated.
     """
     m = _DATE_RANGE.search(prompt)
     if m:
-        start, end = date.fromisoformat(m.group(1)), date.fromisoformat(m.group(2))
-        if start <= end:
-            return start, end
+        try:
+            start, end = date.fromisoformat(m.group(1)), date.fromisoformat(m.group(2))
+        except ValueError:
+            return None, (
+                f"The flight {m.group(0)} has a date that doesn't exist. "
+                "Give real dates as YYYY-MM-DD."
+            )
+        if start > end:
+            return None, (
+                f"The flight {m.group(0)} ends before it starts. Give the start date first."
+            )
+        return (start, end), None
 
     m = _QUARTER.search(prompt)
     if m:
@@ -133,16 +287,17 @@ def _parse_flight(prompt: str, today: date) -> tuple[date, date] | None:
         else:
             year = int(year_text)
         start = date(year, 3 * q - 2, 1)
-        return _upcoming(start, _month_end(year, 3 * q), today, bool(year_text))
+        return _upcoming(start, _month_end(year, 3 * q), today, bool(year_text)), None
 
     m = _MONTH_WITH_YEAR.search(prompt) or _MONTH_AFTER_PREP.search(prompt)
     if m:
         month = 1 + [name[:3] for name in _MONTHS].index(m.group(1).lower()[:3])
         year_text = m.group(2) if m.re is _MONTH_WITH_YEAR else None
         year = int(year_text) if year_text else today.year
-        return _upcoming(date(year, month, 1), _month_end(year, month), today, bool(year_text))
+        flight = _upcoming(date(year, month, 1), _month_end(year, month), today, bool(year_text))
+        return flight, None
 
-    return None
+    return None, None
 
 
 def _flight_has_ended(end_date: Any, today: date | None = None) -> bool:
@@ -158,18 +313,18 @@ def _validation_failed(
     brief: dict,
     prompt: str,
     flight: str,
-    error: str,
+    error: str | list[str],
     assumptions: list[str],
     total_budget: float | None = None,
 ) -> dict[str, Any]:
-    """A plan refused before the crews run, with the reason."""
+    """A plan refused before the crews run, with the reason(s)."""
     return {
         "campaign_name": brief.get("name") or prompt[:120],
         "total_budget": total_budget,
         "flight": flight,
         "status": "validation_failed",
         "approval_required": True,
-        "errors": [error],
+        "errors": [error] if isinstance(error, str) else list(error),
         **({"assumptions": assumptions} if assumptions else {}),
     }
 
@@ -199,9 +354,16 @@ def _parse_brief_from_prompt(prompt: str, today: date | None = None) -> dict:
     """
     today = today or date.today()
     assumptions: list[str] = []
+    parse_errors: list[str] = []
 
-    flight = _parse_flight(prompt, today)
-    if flight is None:
+    budget, budget_error = _parse_budget_detail(prompt)
+    if budget_error:
+        parse_errors.append(budget_error)
+
+    flight, flight_error = _parse_flight_detail(prompt, today)
+    if flight_error:
+        parse_errors.append(flight_error)
+    if flight is None and not flight_error:
         flight = _next_quarter(today)
         assumptions.append(
             f"No flight dates in the request; using the next full quarter "
@@ -214,15 +376,19 @@ def _parse_brief_from_prompt(prompt: str, today: date | None = None) -> dict:
     if am:
         audience = am.group(1).strip()
 
-    return {
+    brief: dict[str, Any] = {
         "name": prompt[:120],
         "objectives": ["awareness", "consideration"],
-        "budget": _parse_budget(prompt),
-        "start_date": flight[0].isoformat(),
-        "end_date": flight[1].isoformat(),
+        "budget": budget,
+        "start_date": flight[0].isoformat() if flight else None,
+        "end_date": flight[1].isoformat() if flight else None,
         "target_audience": audience,
         "assumptions": assumptions,
     }
+    if parse_errors:
+        # Why the request can't be planned as written; not a brief field.
+        brief["parse_errors"] = parse_errors
+    return brief
 
 
 def run_campaign_plan(prompt: str, brief: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -269,11 +435,16 @@ def run_campaign_plan(prompt: str, brief: dict[str, Any] | None = None) -> dict[
 
     # Never invent a budget: a plan must spend what the buyer asked for.
     assumptions = list(brief.pop("assumptions", None) or [])
+    parse_errors = list(brief.pop("parse_errors", None) or [])
     try:
         budget_ok = float(brief.get("budget") or 0) > 0
     except (TypeError, ValueError):
         budget_ok = False
     flight = f"{brief.get('start_date')} to {brief.get('end_date')}"
+    if parse_errors:
+        # The request states a budget or flight that can't be read safely:
+        # ask, rather than plan a guess.
+        return _validation_failed(brief, prompt, flight, parse_errors, assumptions)
     if not budget_ok:
         return _validation_failed(
             brief,
