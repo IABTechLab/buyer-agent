@@ -1091,7 +1091,8 @@ async def request_quotes(
         impressions: Impression volume to quote.
         flight_start: Flight start date (YYYY-MM-DD).
         flight_end: Flight end date (YYYY-MM-DD), not before the start.
-        media_type: display, video, mobile, ctv or linear_tv.
+        media_type: display, video, mobile_app, native or ctv. The seller's
+            catalog decides per product; linear TV can't be quoted here.
         deal_type: PG, PD or PA.
         max_cpm: Ceiling CPM; quotes above it are dropped (0 = none). Not sent
             to the seller as a price.
@@ -1136,6 +1137,7 @@ async def book_deals(
     target_cpm: float = 0,
     max_deals: int = 1,
     seller_url: str | None = None,
+    idempotency_key: str = "",
 ) -> str:
     """Book deals with sellers: quote, rank and book the best within budget.
 
@@ -1145,22 +1147,30 @@ async def book_deals(
 
     Args:
         product_id: Seller product ID (see get_seller_media_kit).
-        budget: Spend limit for this booking.
-        impressions: Impression volume to book.
+        budget: Spend limit for this call. Each deal books ``impressions``, so
+            nothing above budget x 1000 / (impressions x max_deals) CPM is
+            booked.
+        impressions: Impression volume to book per deal.
         flight_start: Flight start date (YYYY-MM-DD).
         flight_end: Flight end date (YYYY-MM-DD), not before the start.
-        media_type: display, video, mobile, ctv or linear_tv.
+        media_type: display, video, mobile_app, native or ctv. The seller's
+            catalog decides per product; linear TV can't be booked here.
         deal_type: PG, PD or PA.
         max_cpm: Ceiling CPM; nothing above it is booked (0 = none). Not sent
             to the seller as a price.
         target_cpm: Optional opening price to ask the seller for (0 = none).
         max_deals: Most deals to book (default 1).
         seller_url: Book only with this seller. Omit to use seller discovery.
+        idempotency_key: Optional. Repeating a call with the same key and the
+            same arguments returns the first booking (``replayed: true``)
+            instead of booking again; use it when retrying after a timeout.
 
     Returns a JSON object with:
     - booked: deals with the seller-issued deal_id, quote_id, seller, product,
       deal_type, final_cpm, impressions, flight dates and local_record_id
     - failed: quotes that were not booked, with the reason
+    - committed_cost (sum of final CPM x impressions), budget,
+      max_cpm_applied (the ceiling actually used), notes
     - total_spend, remaining_budget, sellers, quote_errors
     """
     try:
@@ -1174,15 +1184,34 @@ async def book_deals(
             max_cpm=max_cpm,
             target_cpm=target_cpm,
         )
-        orchestrator = _get_booking_orchestrator(seller_url)
-        result = await seller_booking_service.book_deals(
-            orchestrator,
-            requirements,
-            params,
-            budget=budget,
-            max_deals=max_deals,
-            store=_get_deal_store(),
+        fingerprint = json.dumps(
+            [
+                product_id,
+                budget,
+                impressions,
+                flight_start,
+                flight_end,
+                media_type,
+                deal_type,
+                max_cpm,
+                target_cpm,
+                max_deals,
+                seller_url,
+            ],
+            default=str,
         )
+
+        async def _book() -> dict:
+            return await seller_booking_service.book_deals(
+                _get_booking_orchestrator(seller_url),
+                requirements,
+                params,
+                budget=budget,
+                max_deals=max_deals,
+                store=_get_deal_store(),
+            )
+
+        result = await seller_booking_service.book_once(idempotency_key, fingerprint, _book)
     except ValueError as exc:
         return json.dumps({"error": "invalid_request", "detail": str(exc)})
     return json.dumps(result, indent=2, default=str)

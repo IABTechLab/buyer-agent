@@ -12,8 +12,12 @@ DealStore with the seller-confirmed terms, so ``list_deals`` and
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import logging
 import sqlite3
+import time
+from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any
 
@@ -28,6 +32,32 @@ from ..registry.models import AgentCard, TrustLevel
 logger = logging.getLogger(__name__)
 
 VALID_DEAL_TYPES = ("PG", "PD", "PA")
+
+# Media types these tools accept, and the shared pricing MediaType each is
+# sent as. The seller's catalog has the final say per product (the
+# orchestrator quotes a CTV product as ctv, and refuses linear TV).
+_MEDIA_TYPES: dict[str, str] = {
+    **{k: v for k, v in _PRICING_MEDIA_TYPE_MAP.items() if v != "linear_tv"},
+    "mobile_app": "digital",
+    "native": "digital",
+}
+_LINEAR_WORDS = frozenset({"linear", "linear_tv", "linear tv", "broadcast"})
+
+
+def _media_type(media_type: str) -> tuple[str, str]:
+    """``(channel, wire_media_type)`` for a tool's media type, or ValueError."""
+    channel = " ".join((media_type or "display").strip().lower().split())
+    if channel in _LINEAR_WORDS:
+        raise ValueError(
+            "linear TV can't be booked with these tools: it needs daypart, CPP and GRP "
+            "terms they don't send"
+        )
+    wire = _MEDIA_TYPES.get(channel)
+    if wire is None:
+        raise ValueError(
+            f"unsupported media_type {media_type!r}; use display, video, mobile_app, native or ctv"
+        )
+    return channel, wire
 
 
 def _flight_date(name: str, value: str) -> date:
@@ -68,9 +98,9 @@ def build_request(
 ) -> tuple[InventoryRequirements, DealParams]:
     """Validate tool input and build the orchestrator request.
 
-    ``media_type`` takes the buyer vocabulary (display, video, mobile, ctv,
-    linear_tv); the wire value is the shared pricing MediaType, mapped the
-    way DealBookingFlow maps it. ``max_cpm`` is a ceiling only: it is NOT
+    ``media_type`` takes the buyer vocabulary (display, video, mobile_app,
+    native, ctv; any case); the wire value is the shared pricing MediaType.
+    Linear TV and unknown values are refused. ``max_cpm`` is a ceiling only: it is NOT
     sent as the target, so it can never become the price.
 
     Raises:
@@ -87,7 +117,7 @@ def build_request(
     deal_type = (deal_type or "PD").strip().upper()
     if deal_type not in VALID_DEAL_TYPES:
         raise ValueError(f"deal_type must be PG, PD or PA, got {deal_type!r}")
-    channel = (media_type or "display").strip().lower()
+    channel, wire_media_type = _media_type(media_type)
     requirements = InventoryRequirements(
         media_type=channel,
         deal_types=[deal_type],
@@ -100,7 +130,7 @@ def build_request(
         flight_start=start.isoformat(),
         flight_end=end.isoformat(),
         target_cpm=target_cpm if target_cpm and target_cpm > 0 else None,
-        media_type=_PRICING_MEDIA_TYPE_MAP.get(channel, "digital"),
+        media_type=wire_media_type,
         channel=channel,
     )
     return requirements, params
@@ -168,6 +198,7 @@ def _record_deal(
             impressions=deal.terms.impressions,
             flight_start=deal.terms.flight_start,
             flight_end=deal.terms.flight_end,
+            currency=getattr(deal.pricing, "currency", None) or "USD",
         )
     except (sqlite3.Error, OSError, ValueError, AttributeError):
         logger.exception("Failed to record booked deal %s", deal.deal_id)
@@ -183,11 +214,20 @@ async def book_deals(
     max_deals: int,
     store: Any,
 ) -> dict[str, Any]:
-    """Book the best quotes within ``budget`` and record them locally."""
+    """Book the best quotes within ``budget`` and record them locally.
+
+    The budget is enforced here, not left to the orchestrator: every deal
+    books ``impressions``, so no quote above ``budget * 1000 /
+    (impressions * max_deals)`` CPM is ranked, negotiated or booked (the
+    caller's ``max_cpm`` applies too, whichever is lower).
+    """
     if budget <= 0:
         raise ValueError("budget must be greater than 0")
     if max_deals < 1:
         raise ValueError("max_deals must be at least 1")
+    budget_ceiling = budget * 1000 / (params.impressions * max_deals)
+    if requirements.max_cpm is None or requirements.max_cpm > budget_ceiling:
+        requirements = dataclasses.replace(requirements, max_cpm=budget_ceiling)
     result = await orchestrator.orchestrate(
         inventory_requirements=requirements,
         deal_params=params,
@@ -215,14 +255,87 @@ async def book_deals(
                 "impressions": deal.terms.impressions,
                 "flight_start": deal.terms.flight_start,
                 "flight_end": deal.terms.flight_end,
+                "currency": getattr(deal.pricing, "currency", None) or "USD",
+                "cost": _deal_cost(deal),
                 "local_record_id": _record_deal(store, deal, seller_url, seller_id),
             }
         )
+    over_budget = [
+        r.quote
+        for r in result.quote_results
+        if r.quote is not None
+        and r.quote.pricing.final_cpm is not None
+        and r.quote.pricing.final_cpm > requirements.max_cpm
+    ]
+    notes = []
+    if not booked and over_budget:
+        notes.append(
+            f"{len(over_budget)} quote(s) were above ${requirements.max_cpm:.2f} CPM, the most "
+            f"{params.impressions:,} impressions x {max_deals} deal(s) can cost within the "
+            f"${budget:,.2f} budget (or your max_cpm), so they weren't booked"
+        )
     return {
         "booked": booked,
+        "committed_cost": round(sum(b["cost"] or 0.0 for b in booked), 2),
+        "budget": budget,
+        "max_cpm_applied": round(requirements.max_cpm, 4),
+        **({"notes": notes} if notes else {}),
         "failed": result.selection.failed_bookings,
         "total_spend": result.selection.total_spend,
         "remaining_budget": result.selection.remaining_budget,
         "sellers": len(result.discovered_sellers),
         "quote_errors": [f"{r.seller_id}: {r.error}" for r in result.quote_results if r.error],
     }
+
+
+def _deal_cost(deal: Any) -> float | None:
+    """What a booked deal commits: final CPM x booked impressions / 1000."""
+    cpm, impressions = deal.pricing.final_cpm, deal.terms.impressions
+    if cpm is None or not impressions:
+        return None
+    return round(cpm * impressions / 1000, 2)
+
+
+# Bookings already made under an idempotency key, so an MCP client that
+# re-issues book_deals after a slow response gets the earlier result back
+# instead of a second deal. In-process, kept for a day.
+IDEMPOTENCY_TTL_SECONDS = 24 * 3600
+_BOOKED_BY_KEY: dict[str, tuple[str, float, dict[str, Any]]] = {}
+_KEY_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+async def book_once(
+    idempotency_key: str | None,
+    fingerprint: str,
+    book: Callable[[], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Run ``book`` at most once per ``idempotency_key``.
+
+    A repeat with the same key and the same request returns the first
+    result with ``replayed: true``; a concurrent repeat waits for the first
+    to finish. The same key with a different request is a ValueError. A
+    call that booked nothing isn't remembered, so retrying it tries again.
+    Without a key, ``book`` always runs.
+    """
+    if not idempotency_key:
+        return await book()
+    lock = _KEY_LOCKS.setdefault(idempotency_key, asyncio.Lock())
+    async with lock:
+        now = time.monotonic()
+        for key in [k for k, (_, exp, _) in _BOOKED_BY_KEY.items() if exp <= now]:
+            _BOOKED_BY_KEY.pop(key, None)
+        prior = _BOOKED_BY_KEY.get(idempotency_key)
+        if prior is not None:
+            if prior[0] != fingerprint:
+                raise ValueError(
+                    f"idempotency_key {idempotency_key!r} was already used for a different booking"
+                )
+            return {**prior[2], "replayed": True}
+        result = await book()
+        if result.get("booked"):
+            _BOOKED_BY_KEY[idempotency_key] = (
+                fingerprint,
+                now + IDEMPOTENCY_TTL_SECONDS,
+                result,
+            )
+        return result

@@ -128,7 +128,14 @@ class TestRegistered:
 
 class TestBuildRequest:
     @pytest.mark.parametrize(
-        ("given", "wire"), [("display", "digital"), ("CTV", "ctv"), ("linear_tv", "linear_tv")]
+        ("given", "wire"),
+        [
+            ("display", "digital"),
+            ("CTV", "ctv"),
+            (" Display ", "digital"),
+            ("mobile_app", "digital"),
+            ("native", "digital"),
+        ],
     )
     def test_media_type_maps_to_wire_enum(self, given, wire):
         requirements, params = seller_booking_service.build_request(
@@ -157,6 +164,13 @@ class TestBuildRequest:
             {"flight_start": "2027/01/10"},
             {"flight_end": "Jan 31"},
             {"flight_start": "2027-02-01", "flight_end": "2027-01-31"},
+            # Linear TV needs CPP/GRP/daypart terms these tools don't send.
+            {"media_type": "linear_tv"},
+            {"media_type": "Linear TV"},
+            {"media_type": "broadcast"},
+            # Unknown values are refused, not sent as digital.
+            {"media_type": "audio"},
+            {"media_type": "dispaly"},
         ],
     )
     def test_invalid_input(self, bad):
@@ -364,3 +378,138 @@ class TestFlightDates:
         for name in ("request_quotes", "book_deals"):
             required = tools[name].inputSchema.get("required", [])
             assert {"flight_start", "flight_end"} <= set(required), name
+
+
+# ---------------------------------------------------------------------------
+# Review of #170: linear TV, budget, currency, duplicate calls
+# ---------------------------------------------------------------------------
+
+_BOOK_ARGS = {
+    "product_id": "prod-ros",
+    "budget": 5000,
+    "impressions": 500_000,
+    "flight_start": "2027-01-10",
+    "flight_end": "2027-01-31",
+}
+
+
+async def _book(**overrides) -> dict:
+    return json.loads(_text(await mcp.call_tool("book_deals", {**_BOOK_ARGS, **overrides})))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_idempotency_keys():
+    seller_booking_service._BOOKED_BY_KEY.clear()
+    seller_booking_service._KEY_LOCKS.clear()
+    yield
+    seller_booking_service._BOOKED_BY_KEY.clear()
+    seller_booking_service._KEY_LOCKS.clear()
+
+
+class TestLinearTvRefused:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool", ["request_quotes", "book_deals"])
+    @pytest.mark.parametrize("media_type", ["linear_tv", "Linear TV", "linear"])
+    async def test_refused_before_any_seller_call(self, orchestrator, store, tool, media_type):
+        args = {**_BOOK_ARGS, "media_type": media_type}
+        if tool == "request_quotes":
+            args.pop("budget")
+        out = json.loads(_text(await mcp.call_tool(tool, args)))
+        assert out["error"] == "invalid_request"
+        assert "linear TV" in out["detail"]
+        orchestrator.orchestrate.assert_not_called()
+        orchestrator.discover_sellers.assert_not_called()
+
+
+class TestBudgetIsEnforced:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("overrides", "ceiling"),
+        [
+            ({}, 10.0),  # $5,000 for 500k impressions: at most $10 CPM
+            ({"budget": 50}, 0.1),  # the review's $50 budget
+            ({"max_cpm": 8}, 8.0),  # the caller's ceiling is lower
+            ({"max_cpm": 15}, 10.0),  # the budget's ceiling is lower
+            ({"max_deals": 2}, 5.0),  # each deal books 500k impressions
+        ],
+    )
+    async def test_ceiling_reaching_the_orchestrator(self, orchestrator, store, overrides, ceiling):
+        out = await _book(**overrides)
+        requirements = orchestrator.orchestrate.call_args.kwargs["inventory_requirements"]
+        assert requirements.max_cpm == pytest.approx(ceiling)
+        assert out["max_cpm_applied"] == pytest.approx(ceiling)
+
+    @pytest.mark.asyncio
+    async def test_over_budget_quote_is_reported_when_nothing_books(self, orchestrator, store):
+        orchestrator.orchestrate.return_value = OrchestrationResult(
+            discovered_sellers=[AgentCard(agent_id="seller-1", name="s", url=SELLER)],
+            quote_results=[_quote_result()],  # $6.80 CPM: $3,400 for 500k
+            ranked_quotes=[],
+            selection=DealSelection(
+                booked_deals=[], failed_bookings=[], total_spend=0.0, remaining_budget=50.0
+            ),
+        )
+        out = await _book(budget=50)
+        assert out["booked"] == []
+        assert "above $0.10 CPM" in out["notes"][0]
+        assert "$50.00 budget" in out["notes"][0]
+
+    @pytest.mark.asyncio
+    async def test_committed_cost_is_reported(self, orchestrator, store):
+        out = await _book()
+        assert out["booked"][0]["cost"] == 3400.0
+        assert out["committed_cost"] == 3400.0
+
+
+class TestCurrencyIsRecorded:
+    @pytest.mark.asyncio
+    async def test_deal_currency_reaches_the_store(self, orchestrator, store):
+        deal = _deal()
+        deal.pricing.currency = "EUR"
+        orchestrator.orchestrate.return_value.selection.booked_deals = [deal]
+        out = await _book()
+        [booked] = out["booked"]
+        assert booked["currency"] == "EUR"
+        assert store.get_deal(booked["local_record_id"])["currency"] == "EUR"
+
+
+class TestIdempotencyKey:
+    @pytest.mark.asyncio
+    async def test_repeat_with_the_same_key_books_once(self, orchestrator, store):
+        first = await _book(idempotency_key="k-1")
+        second = await _book(idempotency_key="k-1")
+        assert orchestrator.orchestrate.call_count == 1
+        assert second["replayed"] is True
+        assert second["booked"] == first["booked"]
+
+    @pytest.mark.asyncio
+    async def test_concurrent_repeats_book_once(self, orchestrator, store):
+        import asyncio
+
+        results = await asyncio.gather(*(_book(idempotency_key="k-2") for _ in range(3)))
+        assert orchestrator.orchestrate.call_count == 1
+        assert sum(1 for r in results if r.get("replayed")) == 2
+
+    @pytest.mark.asyncio
+    async def test_same_key_different_request_is_refused(self, orchestrator, store):
+        await _book(idempotency_key="k-3")
+        out = await _book(idempotency_key="k-3", impressions=400_000)
+        assert out["error"] == "invalid_request"
+        assert "already used for a different booking" in out["detail"]
+        assert orchestrator.orchestrate.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_without_a_key_each_call_books(self, orchestrator, store):
+        await _book()
+        await _book()
+        assert orchestrator.orchestrate.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_call_that_booked_nothing_can_be_retried(self, orchestrator, store):
+        booked = orchestrator.orchestrate.return_value.selection.booked_deals
+        orchestrator.orchestrate.return_value.selection.booked_deals = []
+        await _book(idempotency_key="k-4")
+        orchestrator.orchestrate.return_value.selection.booked_deals = booked
+        out = await _book(idempotency_key="k-4")
+        assert orchestrator.orchestrate.call_count == 2
+        assert out["booked"] and "replayed" not in out
