@@ -1081,6 +1081,53 @@ class MultiSellerOrchestrator:
             return untargeted
         return quote
 
+    async def _quote_pg_own_price_first(
+        self,
+        client: Any,
+        quote_request: QuoteRequest,
+        seller_id: str,
+    ) -> QuoteResponse:
+        """Quote PG at the seller's own price; send the target only to lower it.
+
+        A PG quote reserves the seller's capacity (seller-agent#159), so the
+        targeted-then-untargeted pair ``_guard_target_overpay`` sends for PD
+        would hold the volume twice, and the second quote can be refused for
+        capacity, leaving the buyer on its own higher target. So for PG the
+        seller's own price comes first, without the target. Only when the
+        target is below that price is the targeted quote sent; the cheaper
+        of the two is kept, and if the targeted quote fails (for example
+        409 ``insufficient_avails``) the seller's own price stands.
+        """
+        target = quote_request.target_cpm
+        own = await asyncio.wait_for(
+            client.request_quote(quote_request.model_copy(update={"target_cpm": None})),
+            timeout=self._quote_timeout,
+        )
+        own_price = own.pricing.final_cpm
+        own_money, target_money = _money_from_float(own_price), _money_from_float(target)
+        if (
+            own_money is None
+            or target_money is None
+            or target_money.amount_micros >= own_money.amount_micros
+        ):
+            return own  # the target can't lower this price: never send it
+        try:
+            targeted = await asyncio.wait_for(
+                client.request_quote(quote_request), timeout=self._quote_timeout
+            )
+        except Exception as exc:  # noqa: BLE001 - the seller's own price stands
+            logger.info(
+                "Seller %s: targeted PG quote failed (%s); keeping its own price %.2f",
+                seller_id,
+                exc,
+                own_price,
+            )
+            return own
+        targeted_price = targeted.pricing.final_cpm
+        if targeted_price is not None and targeted_price < own_price:
+            return targeted
+        return own
+
     async def request_quotes_parallel(
         self,
         sellers: list[AgentCard],
@@ -1167,14 +1214,21 @@ class MultiSellerOrchestrator:
                     audience_plan=deal_params.audience_plan,
                 )
 
-                # Apply timeout
-                quote = await asyncio.wait_for(
-                    client.request_quote(quote_request),
-                    timeout=self._quote_timeout,
-                )
-                quote = await self._guard_target_overpay(
-                    client, quote_request, quote, seller.agent_id
-                )
+                if quote_request.target_cpm is not None and (
+                    (quote_request.deal_type or "").upper() == "PG"
+                ):
+                    quote = await self._quote_pg_own_price_first(
+                        client, quote_request, seller.agent_id
+                    )
+                else:
+                    # Apply timeout
+                    quote = await asyncio.wait_for(
+                        client.request_quote(quote_request),
+                        timeout=self._quote_timeout,
+                    )
+                    quote = await self._guard_target_overpay(
+                        client, quote_request, quote, seller.agent_id
+                    )
 
                 cpm_display = (
                     f"{quote.pricing.final_cpm:.2f}"
