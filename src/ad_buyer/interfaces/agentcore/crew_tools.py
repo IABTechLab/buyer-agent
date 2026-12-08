@@ -17,48 +17,151 @@ This file lives in the agentcore interface directory so it doesn't modify
 the community-maintained agent/crew code.
 """
 
+import calendar
 import json
 import logging
 import os
 import re
+from datetime import date
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 
-def _parse_brief_from_prompt(prompt: str) -> dict:
+_AMOUNT = r"(\d[\d,]*(?:\.\d+)?)\s*(k|mm|m|million|thousand)?\b"
+_MULTIPLIERS = {
+    "k": 1_000,
+    "thousand": 1_000,
+    "m": 1_000_000,
+    "mm": 1_000_000,
+    "million": 1_000_000,
+}
+_BUDGET_PATTERNS = (
+    # "$250,000", "$2.5K", "$1.5 million"
+    re.compile(r"\$\s*" + _AMOUNT, re.IGNORECASE),
+    # "budget of 250k", "spend: $40,000", "budget is 1.2M"
+    re.compile(r"\b(?:budget|spend)\s*(?:of|is|:)?\s*(?:usd\s*)?\$?\s*" + _AMOUNT, re.IGNORECASE),
+    # "500k budget", "75,000 USD budget"
+    re.compile(_AMOUNT + r"\s*(?:usd\s+|dollars?\s+)?budget\b", re.IGNORECASE),
+)
+_ISO_DATE = r"(\d{4}-\d{2}-\d{2})"
+_DATE_RANGE = re.compile(_ISO_DATE + r"\s*(?:to|through|until|-|–|—)\s*" + _ISO_DATE, re.IGNORECASE)
+_QUARTER = re.compile(r"\bQ([1-4])(?:\s*(?:FY\s*)?'?(\d{4}|\d{2})\b)?", re.IGNORECASE)
+_MONTHS = (
+    "january february march april may june july august september october november december"
+).split()
+# Full names, "sept", and three-letter abbreviations (longest first).
+_MONTH_NAME = "(" + "|".join([*_MONTHS, "sept", *(m[:3] for m in _MONTHS)]) + r")\.?"
+# A month counts only with a year after it ("March 2027") or a preposition
+# before it ("in June"), so a word like "may" in "this may work" doesn't.
+_MONTH_WITH_YEAR = re.compile(r"\b" + _MONTH_NAME + r"\s+(\d{4})\b", re.IGNORECASE)
+_MONTH_AFTER_PREP = re.compile(
+    r"\b(?:in|during|for|throughout|across)\s+" + _MONTH_NAME + r"(?!\w)", re.IGNORECASE
+)
+
+
+def _parse_budget(prompt: str) -> float | None:
+    """The budget stated in the prompt, or None when it doesn't state one.
+
+    Only amounts marked as money count: a ``$`` sign, or the word budget or
+    spend next to the number. "500k impressions" is not a budget.
+    """
+    for pattern in _BUDGET_PATTERNS:
+        m = pattern.search(prompt)
+        if m:
+            amount = float(m.group(1).replace(",", ""))
+            suffix = (m.group(2) or "").lower()
+            amount *= _MULTIPLIERS.get(suffix, 1)
+            if amount > 0:
+                return amount
+    return None
+
+
+def _month_end(year: int, month: int) -> date:
+    return date(year, month, calendar.monthrange(year, month)[1])
+
+
+def _upcoming(start: date, end: date, today: date, year_given: bool) -> tuple[date, date]:
+    """Move a yearless period to its next occurrence that hasn't ended.
+
+    A period that has already begun starts today rather than in the past.
+    """
+    if not year_given and end < today:
+        start = start.replace(year=start.year + 1)
+        end = end.replace(year=end.year + 1)
+    return max(start, today), end
+
+
+def _parse_flight(prompt: str, today: date) -> tuple[date, date] | None:
+    """The flight stated in the prompt, or None when it doesn't state one.
+
+    Understands an ISO date range ("2027-02-01 to 2027-03-31"), a quarter
+    with or without a year ("Q1 2027", "Q1'27", "Q3"), and a month with or
+    without a year ("March 2027", "in June"). Without a year, the next
+    quarter or month that hasn't ended is used.
+    """
+    m = _DATE_RANGE.search(prompt)
+    if m:
+        start, end = date.fromisoformat(m.group(1)), date.fromisoformat(m.group(2))
+        if start <= end:
+            return start, end
+
+    m = _QUARTER.search(prompt)
+    if m:
+        q = int(m.group(1))
+        year_text = m.group(2)
+        if not year_text:
+            year = today.year
+        elif len(year_text) == 2:
+            year = 2000 + int(year_text)
+        else:
+            year = int(year_text)
+        start = date(year, 3 * q - 2, 1)
+        return _upcoming(start, _month_end(year, 3 * q), today, bool(year_text))
+
+    m = _MONTH_WITH_YEAR.search(prompt) or _MONTH_AFTER_PREP.search(prompt)
+    if m:
+        month = 1 + [name[:3] for name in _MONTHS].index(m.group(1).lower()[:3])
+        year_text = m.group(2) if m.re is _MONTH_WITH_YEAR else None
+        year = int(year_text) if year_text else today.year
+        return _upcoming(date(year, month, 1), _month_end(year, month), today, bool(year_text))
+
+    return None
+
+
+def _next_quarter(today: date) -> tuple[date, date]:
+    """The next full calendar quarter after today."""
+    q = (today.month - 1) // 3 + 2
+    year = today.year + (q > 4)
+    q = q - 4 if q > 4 else q
+    return date(year, 3 * q - 2, 1), _month_end(year, 3 * q)
+
+
+def _parse_brief_from_prompt(prompt: str, today: date | None = None) -> dict:
     """Extract structured brief fields from a natural language prompt.
 
     The DealBookingFlow's PortfolioCrew needs a structured brief as input —
     it allocates budget *within* the brief, it doesn't re-extract from text.
-    This function pulls the concrete numbers (budget, dates, channels) so
-    the PortfolioCrew gets the right inputs to reason over.
+    This function pulls the concrete numbers (budget, dates) so the
+    PortfolioCrew gets the right inputs to reason over.
 
     This is input parsing, not decision-making — same as parsing a JSON
     payload. The LLM inside PortfolioCrew does the actual planning.
+
+    ``budget`` is None when the prompt states none: the caller must not
+    invent one. A missing flight defaults to the next full calendar quarter,
+    and that is recorded in ``assumptions``.
     """
+    today = today or date.today()
+    assumptions: list[str] = []
 
-    # Budget
-    budget = 100000
-    m = re.search(r"\$\s*([\d,]+)\s*K\b", prompt, re.IGNORECASE)
-    if m:
-        budget = float(m.group(1).replace(",", "")) * 1000
-    else:
-        m = re.search(r"\$\s*([\d,]+(?:\.\d+)?)\s*M\b", prompt, re.IGNORECASE)
-        if m:
-            budget = float(m.group(1).replace(",", "")) * 1_000_000
-
-    # Quarter → dates
-    start_date, end_date = "2026-10-01", "2026-12-31"
-    quarter_map = {
-        "q1": ("2026-01-01", "2026-03-31"),
-        "q2": ("2026-04-01", "2026-06-30"),
-        "q3": ("2026-07-01", "2026-09-30"),
-        "q4": ("2026-10-01", "2026-12-31"),
-    }
-    qm = re.search(r"\b(Q[1-4])\b", prompt, re.IGNORECASE)
-    if qm:
-        start_date, end_date = quarter_map.get(qm.group(1).lower(), (start_date, end_date))
+    flight = _parse_flight(prompt, today)
+    if flight is None:
+        flight = _next_quarter(today)
+        assumptions.append(
+            f"No flight dates in the request; using the next full quarter "
+            f"({flight[0].isoformat()} to {flight[1].isoformat()})."
+        )
 
     # Audience
     audience = "general"
@@ -69,10 +172,11 @@ def _parse_brief_from_prompt(prompt: str) -> dict:
     return {
         "name": prompt[:120],
         "objectives": ["awareness", "consideration"],
-        "budget": budget,
-        "start_date": start_date,
-        "end_date": end_date,
+        "budget": _parse_budget(prompt),
+        "start_date": flight[0].isoformat(),
+        "end_date": flight[1].isoformat(),
         "target_audience": audience,
+        "assumptions": assumptions,
     }
 
 
@@ -118,9 +222,24 @@ def run_campaign_plan(prompt: str, brief: dict[str, Any] | None = None) -> dict[
     if isinstance(brief.get("objectives"), str):
         brief["objectives"] = [brief["objectives"]]
 
-    # Ensure budget is positive
-    if not brief.get("budget") or float(brief.get("budget", 0)) <= 0:
-        brief["budget"] = 100000
+    # Never invent a budget: a plan must spend what the buyer asked for.
+    assumptions = list(brief.pop("assumptions", None) or [])
+    try:
+        budget_ok = float(brief.get("budget") or 0) > 0
+    except (TypeError, ValueError):
+        budget_ok = False
+    if not budget_ok:
+        return {
+            "campaign_name": brief.get("name") or prompt[:120],
+            "total_budget": None,
+            "flight": f"{brief.get('start_date')} to {brief.get('end_date')}",
+            "status": "validation_failed",
+            "approval_required": True,
+            "errors": [
+                'No budget found in the request. Say how much to spend, for example "$250K".'
+            ],
+            **({"assumptions": assumptions} if assumptions else {}),
+        }
 
     logger.info("Campaign brief: %s", json.dumps(brief, default=str))
 
@@ -179,5 +298,8 @@ def run_campaign_plan(prompt: str, brief: dict[str, Any] | None = None) -> dict[
 
     if flow.state.errors:
         response["errors"] = flow.state.errors
+
+    if assumptions:
+        response["assumptions"] = assumptions
 
     return response
