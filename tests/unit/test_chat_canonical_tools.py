@@ -163,11 +163,13 @@ class TestChatMediaTypeReachesWireAsSharedEnum:
         (None, "display", "digital"),  # tool default
         ("display", "display", "digital"),
         ("video", "video", "digital"),
-        ("Mobile", "Mobile", "digital"),
+        ("mobile_app", "mobile_app", "digital"),
+        ("native", "native", "digital"),
         ("ctv", "ctv", "ctv"),
-        ("linear", "linear", "linear_tv"),
-        ("linear_tv", "linear_tv", "linear_tv"),
-        ("audio", "audio", "digital"),
+        # LLMs send any case and stray spaces.
+        ("Mobile", "mobile", "digital"),
+        ("Display", "display", "digital"),
+        (" CTV ", "ctv", "ctv"),
     ]
 
     @pytest.mark.asyncio
@@ -204,6 +206,37 @@ class TestChatMediaTypeReachesWireAsSharedEnum:
         assert call["deal_params"].media_type == wire
         assert call["deal_params"].channel == channel
         assert call["inventory_requirements"].media_type == channel
+
+    REFUSED = [
+        ("linear", "Linear TV can't be booked from chat"),
+        ("linear_tv", "Linear TV can't be booked from chat"),
+        ("Linear TV", "Linear TV can't be booked from chat"),
+        ("broadcast", "Linear TV can't be booked from chat"),
+        ("audio", "Unsupported media type 'audio'"),
+        ("dispaly", "Unsupported media type 'dispaly'"),
+    ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("given", "reply"), REFUSED)
+    async def test_linear_and_unknown_are_refused_not_sent_as_digital(
+        self, mock_orchestrator, given, reply
+    ):
+        quoted = await RequestQuotesTool(orchestrator=mock_orchestrator)._arun(
+            product_id="prod-1", impressions=100_000, media_type=given
+        )
+        booked = await BookDealsTool(orchestrator=mock_orchestrator)._arun(
+            product_id="prod-1", budget=1_000.0, impressions=100_000, media_type=given
+        )
+        assert reply in quoted and reply in booked
+        mock_orchestrator.discover_sellers.assert_not_called()
+        mock_orchestrator.request_quotes_parallel.assert_not_called()
+        mock_orchestrator.orchestrate.assert_not_called()
+
+    def test_help_text_offers_only_what_chat_can_book(self):
+        from ad_buyer.interfaces.chat.main import _MEDIA_TYPE_HELP
+
+        assert "mobile_app" in _MEDIA_TYPE_HELP
+        assert "linear_tv" not in _MEDIA_TYPE_HELP
 
 
 # ---------------------------------------------------------------------------
@@ -264,3 +297,34 @@ class TestPerTurnPromptMatchesRealTools:
 
         assert "request_quotes" in source
         assert "book_deals" in source
+
+
+def test_nothing_booked_reply_says_why_each_seller_gave_no_quote():
+    from ad_buyer.interfaces.chat.main import _format_orchestration_result
+    from ad_buyer.orchestration.multi_seller import (
+        DealSelection,
+        OrchestrationResult,
+        SellerQuoteResult,
+    )
+
+    result = OrchestrationResult(
+        discovered_sellers=[MagicMock()],
+        quote_results=[
+            SellerQuoteResult(
+                seller_id="seller-a",
+                seller_url="http://a",
+                quote=None,
+                deal_type="PG",
+                error="media_type_not_supported: product 'prod-nbc' is linear TV, ...",
+            )
+        ],
+        ranked_quotes=[],
+        selection=DealSelection(
+            booked_deals=[], failed_bookings=[], total_spend=0.0, remaining_budget=1_000.0
+        ),
+    )
+
+    reply = _format_orchestration_result(result)
+
+    assert "No deals were booked." in reply
+    assert "seller-a: media_type_not_supported: product 'prod-nbc' is linear TV" in reply

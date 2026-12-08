@@ -143,6 +143,14 @@ def _format_orchestration_result(result: Any) -> str:
         for failure in selection.failed_bookings:
             lines.append(f"  - {failure}")
 
+    # Why a seller gave no quote (e.g. a linear TV product refused, or an
+    # unresolvable product), so "nothing booked" always says why.
+    quote_errors = [r for r in (result.quote_results or []) if r.error]
+    if not selection.booked_deals and quote_errors:
+        lines.append("Seller errors:")
+        for r in quote_errors:
+            lines.append(f"  - {r.seller_id}: {r.error}")
+
     lines.append(
         f"(Sellers discovered: {len(result.discovered_sellers)}, "
         f"quotes ranked: {len(result.ranked_quotes)})"
@@ -151,19 +159,49 @@ def _format_orchestration_result(result: Any) -> str:
 
 
 _MEDIA_TYPE_HELP = (
-    "Media type: display, video, mobile, ctv or linear_tv "
-    "(sent to the seller as digital, ctv or linear_tv)"
+    "Media type: display, video, mobile_app, native or ctv. Linear TV can't be "
+    "booked from chat (it needs daypart, CPP and GRP terms)."
 )
 
+# Chat media types and the shared pricing MediaType each is sent as. The
+# seller's catalog has the final say per product (see _product_media_type).
+_CHAT_MEDIA_TYPES: dict[str, str] = {
+    **{k: v for k, v in _PRICING_MEDIA_TYPE_MAP.items() if v != "linear_tv"},
+    "mobile_app": "digital",
+    "native": "digital",
+}
+_LINEAR_WORDS = frozenset({"linear", "linear_tv", "linear tv", "broadcast"})
 
-def _wire_media_type(media_type: str) -> str:
-    """Map a chat media type onto the shared pricing MediaType.
+
+def _chat_media_type(media_type: str) -> tuple[str, str, str | None]:
+    """``(channel, wire_media_type, error)`` for a chat media type.
 
     Discovery speaks inventory vocabulary ("display", "mobile"); quotes and
-    deals validate against the shared enum (digital | ctv | linear_tv). The
-    same mapping DealBookingFlow uses; anything unknown is ``digital``.
+    deals validate against the shared enum (digital | ctv | linear_tv).
+    Case and spaces don't matter. Linear TV and anything unknown are
+    refused with ``error`` rather than sent as ``digital``.
     """
-    return _PRICING_MEDIA_TYPE_MAP.get((media_type or "").strip().lower(), "digital")
+    channel = " ".join((media_type or "").strip().lower().split())
+    if channel in _LINEAR_WORDS:
+        return (
+            channel,
+            "",
+            (
+                "Linear TV can't be booked from chat: it needs daypart, CPP and GRP "
+                "terms that these tools don't collect."
+            ),
+        )
+    wire = _CHAT_MEDIA_TYPES.get(channel)
+    if wire is None:
+        return (
+            channel,
+            "",
+            (
+                f"Unsupported media type {media_type!r}. Use one of: display, video, "
+                "mobile_app, native or ctv."
+            ),
+        )
+    return channel, wire, None
 
 
 class RequestQuotesInput(BaseModel):
@@ -205,8 +243,11 @@ class RequestQuotesTool(BaseTool):
         flight_end: str = "",
         max_cpm: float = 0,
     ) -> str:
+        channel, wire_media_type, media_error = _chat_media_type(media_type)
+        if media_error:
+            return media_error
         requirements = InventoryRequirements(
-            media_type=media_type,
+            media_type=channel,
             deal_types=[deal_type],
             max_cpm=max_cpm if max_cpm > 0 else None,
         )
@@ -216,8 +257,8 @@ class RequestQuotesTool(BaseTool):
             impressions=impressions,
             flight_start=flight_start,
             flight_end=flight_end,
-            media_type=_wire_media_type(media_type),
-            channel=media_type,
+            media_type=wire_media_type,
+            channel=channel,
         )
 
         sellers = await self._orchestrator.discover_sellers(requirements)
@@ -290,8 +331,11 @@ class BookDealsTool(BaseTool):
         max_cpm: float = 0,
         max_deals: int = 1,
     ) -> str:
+        channel, wire_media_type, media_error = _chat_media_type(media_type)
+        if media_error:
+            return media_error
         requirements = InventoryRequirements(
-            media_type=media_type,
+            media_type=channel,
             deal_types=[deal_type],
             max_cpm=max_cpm if max_cpm > 0 else None,
         )
@@ -302,8 +346,8 @@ class BookDealsTool(BaseTool):
             flight_start=flight_start,
             flight_end=flight_end,
             target_cpm=max_cpm if max_cpm > 0 else None,
-            media_type=_wire_media_type(media_type),
-            channel=media_type,
+            media_type=wire_media_type,
+            channel=channel,
         )
 
         result = await self._orchestrator.orchestrate(

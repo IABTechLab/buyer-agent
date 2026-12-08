@@ -341,6 +341,43 @@ class DealParams:
     channel: str | None = None
 
 
+# The pricing MediaType a seller's product is sold as, from its catalog
+# ``ext.inventory_type`` (or declared ad_formats). Anything else is digital.
+_LINEAR_INVENTORY = frozenset({"linear_tv", "linear"})
+
+
+def _product_media_type(product: Any, deal_params: DealParams) -> tuple[str | None, str | None]:
+    """The wire media type to quote ``product`` with: ``(media_type, error)``.
+
+    The seller's own catalog decides, not the caller's default: a CTV
+    product is quoted as ``ctv`` and any other typed product as
+    ``digital``, whatever the caller sent. Linear TV is refused: it is
+    bought on daypart, CPP and GRP terms the buyer doesn't send, and
+    quoting it as a digital CPM deal books the wrong commercial terms.
+    Without a catalog entry (no catalog client), ``deal_params.media_type``
+    is used as before.
+    """
+    if product is None:
+        return deal_params.media_type, None
+    ext = getattr(product, "ext", None) or {}
+    inventory_type = str(ext.get("inventory_type") or "").strip().lower()
+    from ..clients.opendirect_client import _normalize_ad_format
+
+    formats = {_normalize_ad_format(str(f)) for f in ext.get("ad_formats") or []}
+    if inventory_type in _LINEAR_INVENTORY or (not inventory_type and formats & _LINEAR_INVENTORY):
+        product_id = getattr(product, "id", None) or deal_params.product_id
+        return None, (
+            f"media_type_not_supported: product {product_id!r} is linear TV, which needs "
+            "daypart, CPP and GRP terms this booking path doesn't send; book it with the "
+            "seller's linear TV terms instead"
+        )
+    if inventory_type == "ctv" or (not inventory_type and formats == {"ctv"}):
+        return "ctv", None
+    if inventory_type or formats:
+        return "digital", None
+    return deal_params.media_type, None
+
+
 @dataclass
 class SellerQuoteResult:
     """Result of requesting a quote from a single seller.
@@ -906,6 +943,19 @@ class MultiSellerOrchestrator:
         seller: AgentCard,
         deal_params: DealParams,
     ) -> tuple[str | None, str, str | None, list[dict[str, Any]]]:
+        """Resolve the recommended product onto ONE seller's catalog (id only).
+
+        See ``_resolve_catalog_product``; this returns the product's id in
+        place of the product.
+        """
+        product, outcome, error, invalid = await self._resolve_catalog_product(seller, deal_params)
+        return (product.id if product is not None else None), outcome, error, invalid
+
+    async def _resolve_catalog_product(
+        self,
+        seller: AgentCard,
+        deal_params: DealParams,
+    ) -> tuple[Any | None, str, str | None, list[dict[str, Any]]]:
         """Resolve the recommended product onto ONE seller's own catalog.
 
         Invariant enforced: a product ID is only ever sent to the seller
@@ -933,8 +983,8 @@ class MultiSellerOrchestrator:
         ``catalog_error`` carrying the per-product reasons.
 
         Returns:
-            (resolved_product_id, outcome, error, invalid_products).
-            ``resolved_product_id`` is None when the seller must be
+            (resolved_product, outcome, error, invalid_products).
+            ``resolved_product`` is None when the seller must be
             skipped; ``error`` then holds a ``product_not_resolvable: ...``
             message for the SellerQuoteResult. ``outcome`` is one of
             "exact_id" / "name_match" / "channel_match" / "unresolved" /
@@ -985,7 +1035,7 @@ class MultiSellerOrchestrator:
         # Tier 1: the recommended ID is native to this seller's catalog.
         for product in products:
             if product.id == deal_params.product_id:
-                return product.id, "exact_id", None, invalid_products
+                return product, "exact_id", None, invalid_products
 
         # Tier 2: equivalent product by name (case-insensitive exact).
         if deal_params.product_name:
@@ -995,7 +1045,7 @@ class MultiSellerOrchestrator:
                 key=lambda p: p.id or "",
             )
             if named:
-                return named[0].id, "name_match", None, invalid_products
+                return named[0], "name_match", None, invalid_products
 
         # Tier 3: equivalent product by channel/ad-format. Both sides are
         # normalized through the shared alias table so the buyer's channel
@@ -1014,7 +1064,7 @@ class MultiSellerOrchestrator:
             # Deterministic, buyer-favorable pick: cheapest declared price
             # first (unpriced/on-request products sort last), then by id.
             candidates.sort(key=lambda p: (p.base_price <= 0, p.base_price, p.id or ""))
-            return candidates[0].id, "channel_match", None, invalid_products
+            return candidates[0], "channel_match", None, invalid_products
 
         return (
             None,
@@ -1058,13 +1108,15 @@ class MultiSellerOrchestrator:
             # recommended product onto THIS seller's catalog before quoting.
             # Without a catalog client factory, legacy passthrough applies.
             product_id = deal_params.product_id
+            resolved_product: Any | None = None
             if self._catalog_client_factory is not None:
                 (
-                    resolved_id,
+                    resolved_product,
                     outcome,
                     resolve_error,
                     invalid_products,
-                ) = await self._resolve_product_for_seller(seller, deal_params)
+                ) = await self._resolve_catalog_product(seller, deal_params)
+                resolved_id = resolved_product.id if resolved_product is not None else None
                 await self._emit(
                     EventType.PRODUCT_RESOLUTION,
                     payload={
@@ -1101,6 +1153,19 @@ class MultiSellerOrchestrator:
                     )
                 product_id = resolved_id
 
+            # The seller's catalog says what the product is sold as: quote it
+            # with that media type, and never quote linear TV as digital CPM.
+            media_type, media_error = _product_media_type(resolved_product, deal_params)
+            if media_type is None:
+                logger.info("Skipping seller %s: %s", seller.agent_id, media_error)
+                return SellerQuoteResult(
+                    seller_id=seller.agent_id,
+                    seller_url=seller_url,
+                    quote=None,
+                    deal_type=deal_params.deal_type,
+                    error=media_error,
+                )
+
             try:
                 client = self._client_for_booking(seller_url)
 
@@ -1111,7 +1176,7 @@ class MultiSellerOrchestrator:
                     flight_start=deal_params.flight_start,
                     flight_end=deal_params.flight_end,
                     target_cpm=deal_params.target_cpm,
-                    media_type=deal_params.media_type,
+                    media_type=media_type,
                     audience_plan=deal_params.audience_plan,
                 )
 
