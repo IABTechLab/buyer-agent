@@ -7,9 +7,9 @@ The bookings endpoints manage the full campaign booking lifecycle --- from brief
 ## Status Lifecycle
 
 ```
-pending --> running --> awaiting_approval --> completed
-                                         \-> failed
-                   \-> failed
+pending --> running --> awaiting_approval --> approving --> completed
+                   \-> failed                           \-> partially_booked --(retry)--> approving
+                                                       \-> failed ----------(retry)--> approving
 ```
 
 | Status | Meaning |
@@ -17,8 +17,10 @@ pending --> running --> awaiting_approval --> completed
 | `pending` | Job created, background flow starting |
 | `running` | Budget allocation, inventory research, and negotiation (if eligible) in progress |
 | `awaiting_approval` | Recommendations ready for human review |
+| `approving` | An approval is booking the approved lines; another approval on the job gets `409` until it finishes |
 | `completed` | Deals booked (or no recommendations approved) |
-| `failed` | An error occurred during the flow |
+| `partially_booked` | An approval booked some lines and some failed; approve again to retry the failed lines |
+| `failed` | An error occurred during the flow. If it happened during an approval, approve again to retry |
 
 !!! info "Negotiation During the Running Phase"
     During the `running` phase, the buyer agent may negotiate pricing with the seller for eligible buyer tiers (Agency and Advertiser). The `kpis.target_cpm` field in the campaign brief can drive negotiation behavior by setting the buyer's target price. See the [Negotiation Guide](../guides/negotiation.md) for details.
@@ -109,7 +111,7 @@ curl http://localhost:8001/bookings/a1b2c3d4-5678-90ab-cdef-1234567890ab
 
 ## POST /bookings/{job_id}/approve
 
-Approve specific product recommendations for booking. Only valid when the job status is `awaiting_approval`.
+Approve specific product recommendations for booking. Valid when the job status is `awaiting_approval`, or to retry an approval that ended `failed` or `partially_booked`. Lines already booked by an earlier approval are not booked again.
 
 ### Request Body --- `ApprovalRequest`
 
@@ -122,8 +124,11 @@ Approve specific product recommendations for booking. Only valid when the job st
 | Field | Type | Description |
 |-------|------|-------------|
 | `status` | `string` | `success` or `failed` |
+| `job_status` | `string` | The job's status after this approval: `completed`, `partially_booked` or `failed` |
 | `approved_count` | `int` | Number of products approved |
-| `booked` | `int` | Number of line items booked |
+| `booked` | `int` | Number of line items booked on the job so far |
+| `booked_now` | `int` | Number of line items booked by this call |
+| `failed` | `list[object]` | Lines this call could not book, with the reason |
 | `total_cost` | `float` | Total cost of booked items |
 
 ### Example
@@ -138,14 +143,17 @@ curl -X POST http://localhost:8001/bookings/a1b2c3d4-.../approve \
 
 ## POST /bookings/{job_id}/approve-all
 
-Approve all pending recommendations for booking. Only valid when the job status is `awaiting_approval`.
+Approve all pending recommendations for booking. Valid when the job status is `awaiting_approval`, or to retry an approval that ended `failed` or `partially_booked`. Lines already booked by an earlier approval are not booked again.
 
 ### Response
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `status` | `string` | `success` or `failed` |
-| `booked` | `int` | Number of line items booked |
+| `job_status` | `string` | The job's status after this approval: `completed`, `partially_booked` or `failed` |
+| `booked` | `int` | Number of line items booked on the job so far |
+| `booked_now` | `int` | Number of line items booked by this call |
+| `failed` | `list[object]` | Lines this call could not book, with the reason |
 | `total_impressions` | `int` | Total impressions across booked lines |
 | `total_cost` | `float` | Total cost of booked items |
 
@@ -202,10 +210,12 @@ All booking endpoints return structured error responses with an HTTP status code
 | `POST /bookings` | `422` | `validation_error` | Brief payload fails Pydantic schema validation |
 | `GET /bookings/{job_id}` | `404` | `not_found` | No booking job exists with the given ID |
 | `POST /bookings/{job_id}/approve` | `404` | `not_found` | No booking job exists with the given ID |
-| `POST /bookings/{job_id}/approve` | `409` | `invalid_status` | Job is not in `awaiting_approval` status |
+| `POST /bookings/{job_id}/approve` | `400` | `detail`: "Job is not awaiting approval. Current status: …" | Job is not `awaiting_approval`, and not a `failed` or `partially_booked` approval that can be retried |
+| `POST /bookings/{job_id}/approve` | `409` | `detail`: "An approval for this job is already in progress" | An approval for this job is already running (status `approving`) |
 | `POST /bookings/{job_id}/approve` | `400` | `invalid_products` | None of the submitted product IDs match pending recommendations |
 | `POST /bookings/{job_id}/approve-all` | `404` | `not_found` | No booking job exists with the given ID |
-| `POST /bookings/{job_id}/approve-all` | `409` | `invalid_status` | Job is not in `awaiting_approval` status |
+| `POST /bookings/{job_id}/approve-all` | `400` | `detail`: "Job is not awaiting approval. Current status: …" | Job is not `awaiting_approval`, and not a `failed` or `partially_booked` approval that can be retried |
+| `POST /bookings/{job_id}/approve-all` | `409` | `detail`: "An approval for this job is already in progress" | An approval for this job is already running (status `approving`) |
 | `GET /bookings` | `422` | `validation_error` | Invalid query parameter value (e.g., non-integer `limit`) |
 | *any* | `500` | `internal_error` | Unexpected server error during booking flow execution |
 
