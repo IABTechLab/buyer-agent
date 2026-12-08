@@ -25,7 +25,7 @@ base $15 vs a $12 ceiling with floor $10 -- bookable, but the buyer
 walked. These tests use those numbers.
 """
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -858,3 +858,43 @@ class TestNegotiationSendsSellerKey:
             end_date="2027-01-31",
         )
         assert seen and seen[0].headers["X-API-Key"] == "key-a"
+
+    @pytest.mark.asyncio
+    async def test_negotiation_uses_the_quoting_sellers_client(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """negotiate_above_ceiling asks for the client of the seller it negotiates with.
+
+        Guards the call site: without the seller URL the default client is
+        built with no key, and every unit above would still pass.
+        """
+        client = mock_deals_client_factory(SELLER_URL)
+        client.request_quote.side_effect = [
+            _quote(quote_id="q-high", final_cpm=15.0),
+            _quote(quote_id="q-neg", final_cpm=11.5),
+        ]
+        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.5)
+        mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        with patch.object(
+            orch, "_get_negotiation_client", wraps=orch._get_negotiation_client
+        ) as spy:
+            result = await orch.orchestrate(
+                inventory_requirements=_requirements(),
+                deal_params=_deal_params(),
+                budget=100_000.0,
+                max_deals=1,
+            )
+
+        assert len(result.selection.booked_deals) == 1
+        spy.assert_called_once_with(SELLER_URL)
