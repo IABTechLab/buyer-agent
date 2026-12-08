@@ -48,6 +48,7 @@ Start a new booking workflow. The flow runs in the background; poll `GET /bookin
 | `target_audience` | `object` | yes | Audience targeting specification |
 | `kpis` | `object` | no | Key performance indicators |
 | `channels` | `list[string]` | no | Preferred channels (e.g. `branding`, `ctv`, `mobile_app`, `performance`) |
+| `deal_types` | `list[string]` | no | Preferred deal types, most preferred first: `PG`, `PD` or `PA` (e.g. `["PG"]` to buy display as programmatic guaranteed). Applies to every line; omit to use the per-channel defaults |
 
 ### Response --- `BookingResponse`
 
