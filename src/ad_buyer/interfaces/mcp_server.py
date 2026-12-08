@@ -1073,10 +1073,10 @@ def _get_booking_orchestrator(seller_url: str | None = None) -> Any:
 async def request_quotes(
     product_id: str,
     impressions: int,
+    flight_start: str,
+    flight_end: str,
     media_type: str = "display",
     deal_type: str = "PD",
-    flight_start: str = "",
-    flight_end: str = "",
     max_cpm: float = 0,
     target_cpm: float = 0,
     seller_url: str | None = None,
@@ -1089,10 +1089,10 @@ async def request_quotes(
     Args:
         product_id: Seller product ID (see get_seller_media_kit).
         impressions: Impression volume to quote.
+        flight_start: Flight start date (YYYY-MM-DD).
+        flight_end: Flight end date (YYYY-MM-DD), not before the start.
         media_type: display, video, mobile, ctv or linear_tv.
         deal_type: PG, PD or PA.
-        flight_start: Flight start date (YYYY-MM-DD).
-        flight_end: Flight end date (YYYY-MM-DD).
         max_cpm: Ceiling CPM; quotes above it are dropped (0 = none). Not sent
             to the seller as a price.
         target_cpm: Optional opening price to ask the seller for (0 = none).
@@ -1128,10 +1128,10 @@ async def book_deals(
     product_id: str,
     budget: float,
     impressions: int,
+    flight_start: str,
+    flight_end: str,
     media_type: str = "display",
     deal_type: str = "PD",
-    flight_start: str = "",
-    flight_end: str = "",
     max_cpm: float = 0,
     target_cpm: float = 0,
     max_deals: int = 1,
@@ -1147,10 +1147,10 @@ async def book_deals(
         product_id: Seller product ID (see get_seller_media_kit).
         budget: Spend limit for this booking.
         impressions: Impression volume to book.
+        flight_start: Flight start date (YYYY-MM-DD).
+        flight_end: Flight end date (YYYY-MM-DD), not before the start.
         media_type: display, video, mobile, ctv or linear_tv.
         deal_type: PG, PD or PA.
-        flight_start: Flight start date (YYYY-MM-DD).
-        flight_end: Flight end date (YYYY-MM-DD).
         max_cpm: Ceiling CPM; nothing above it is booked (0 = none). Not sent
             to the seller as a price.
         target_cpm: Optional opening price to ask the seller for (0 = none).

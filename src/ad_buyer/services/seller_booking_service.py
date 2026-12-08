@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from datetime import date
 from typing import Any
 
 from ..flows.deal_booking_flow import _PRICING_MEDIA_TYPE_MAP
@@ -27,6 +28,16 @@ from ..registry.models import AgentCard, TrustLevel
 logger = logging.getLogger(__name__)
 
 VALID_DEAL_TYPES = ("PG", "PD", "PA")
+
+
+def _flight_date(name: str, value: str) -> date:
+    """Parse a required flight date, as the quote request will send it."""
+    if not value or not value.strip():
+        raise ValueError(f"{name} is required (YYYY-MM-DD)")
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError:
+        raise ValueError(f"{name} must be a date in YYYY-MM-DD form, got {value!r}") from None
 
 
 class FixedSellers:
@@ -69,6 +80,10 @@ def build_request(
         raise ValueError("product_id is required")
     if impressions <= 0:
         raise ValueError("impressions must be greater than 0")
+    start = _flight_date("flight_start", flight_start)
+    end = _flight_date("flight_end", flight_end)
+    if end < start:
+        raise ValueError(f"flight_end {end} is before flight_start {start}")
     deal_type = (deal_type or "PD").strip().upper()
     if deal_type not in VALID_DEAL_TYPES:
         raise ValueError(f"deal_type must be PG, PD or PA, got {deal_type!r}")
@@ -82,8 +97,8 @@ def build_request(
         product_id=product_id,
         deal_type=deal_type,
         impressions=impressions,
-        flight_start=flight_start or "",
-        flight_end=flight_end or "",
+        flight_start=start.isoformat(),
+        flight_end=end.isoformat(),
         target_cpm=target_cpm if target_cpm and target_cpm > 0 else None,
         media_type=_PRICING_MEDIA_TYPE_MAP.get(channel, "digital"),
         channel=channel,

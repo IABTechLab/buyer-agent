@@ -136,8 +136,8 @@ class TestBuildRequest:
             impressions=1000,
             media_type=given,
             deal_type="pg",
-            flight_start="",
-            flight_end="",
+            flight_start="2027-01-10",
+            flight_end="2027-01-31",
             max_cpm=15,
             target_cpm=0,
         )
@@ -148,7 +148,16 @@ class TestBuildRequest:
 
     @pytest.mark.parametrize(
         "bad",
-        [{"product_id": ""}, {"impressions": 0}, {"deal_type": "XX"}],
+        [
+            {"product_id": ""},
+            {"impressions": 0},
+            {"deal_type": "XX"},
+            {"flight_start": ""},
+            {"flight_end": ""},
+            {"flight_start": "2027/01/10"},
+            {"flight_end": "Jan 31"},
+            {"flight_start": "2027-02-01", "flight_end": "2027-01-31"},
+        ],
     )
     def test_invalid_input(self, bad):
         args = {
@@ -156,8 +165,8 @@ class TestBuildRequest:
             "impressions": 1000,
             "media_type": "display",
             "deal_type": "PD",
-            "flight_start": "",
-            "flight_end": "",
+            "flight_start": "2027-01-10",
+            "flight_end": "2027-01-31",
             "max_cpm": 0,
             "target_cpm": 0,
             **bad,
@@ -168,12 +177,18 @@ class TestBuildRequest:
 
 class TestRequestQuotesTool:
     @pytest.mark.asyncio
-    async def test_returns_ranked_quotes_and_never_books(self, orchestrator):
+    async def test_returns_ranked_quotes_without_booking(self, orchestrator):
         out = json.loads(
             _text(
                 await mcp.call_tool(
                     "request_quotes",
-                    {"product_id": "prod-ros", "impressions": 500_000, "seller_url": SELLER},
+                    {
+                        "product_id": "prod-ros",
+                        "impressions": 500_000,
+                        "flight_start": "2027-01-10",
+                        "flight_end": "2027-01-31",
+                        "seller_url": SELLER,
+                    },
                 )
             )
         )
@@ -191,7 +206,14 @@ class TestRequestQuotesTool:
         out = json.loads(
             _text(
                 await mcp.call_tool(
-                    "request_quotes", {"product_id": "p", "impressions": 1, "deal_type": "XX"}
+                    "request_quotes",
+                    {
+                        "product_id": "p",
+                        "impressions": 1,
+                        "flight_start": "2027-01-10",
+                        "flight_end": "2027-01-31",
+                        "deal_type": "XX",
+                    },
                 )
             )
         )
@@ -238,7 +260,14 @@ class TestBookDealsTool:
         out = json.loads(
             _text(
                 await mcp.call_tool(
-                    "book_deals", {"product_id": "p", "budget": 0, "impressions": 1000}
+                    "book_deals",
+                    {
+                        "product_id": "p",
+                        "budget": 0,
+                        "impressions": 1000,
+                        "flight_start": "2027-01-10",
+                        "flight_end": "2027-01-31",
+                    },
                 )
             )
         )
@@ -271,9 +300,67 @@ class TestOperatorOnly:
     ):
         denial = json.dumps({"error": "authentication_required"})
         monkeypatch.setattr(mcp_server, "_deny_unless_operator", lambda: denial)
+        args = {**args, "flight_start": "2027-01-10", "flight_end": "2027-01-31"}
 
         out = json.loads(_text(await mcp.call_tool(tool, args)))
 
         assert out["error"] == "authentication_required"
         orchestrator.discover_sellers.assert_not_called()
         orchestrator.orchestrate.assert_not_called()
+
+
+class TestFlightDates:
+    """Flight dates are required and checked before any seller is called."""
+
+    def test_dates_reach_the_quote_request_in_wire_form(self):
+        from ad_buyer.clients.contract_mappers import to_wire_quote_request
+        from ad_buyer.models.deals import QuoteRequest
+
+        _, params = seller_booking_service.build_request(
+            product_id="p",
+            impressions=1000,
+            media_type="display",
+            deal_type="PD",
+            flight_start=" 2027-01-10 ",
+            flight_end="2027-01-31",
+            max_cpm=0,
+            target_cpm=0,
+        )
+        assert (params.flight_start, params.flight_end) == ("2027-01-10", "2027-01-31")
+        wire = to_wire_quote_request(
+            QuoteRequest(
+                product_id="p",
+                deal_type="PD",
+                impressions=1000,
+                flight_start=params.flight_start,
+                flight_end=params.flight_end,
+            )
+        )
+        assert str(wire.flight_start) == "2027-01-10"
+
+    @pytest.mark.asyncio
+    async def test_bad_dates_are_rejected_before_any_seller_call(self, orchestrator, store):
+        out = json.loads(
+            _text(
+                await mcp.call_tool(
+                    "book_deals",
+                    {
+                        "product_id": "p",
+                        "budget": 5000,
+                        "impressions": 1000,
+                        "flight_start": "2027-02-01",
+                        "flight_end": "2027-01-31",
+                    },
+                )
+            )
+        )
+        assert out["error"] == "invalid_request"
+        assert "before flight_start" in out["detail"]
+        orchestrator.orchestrate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_dates_are_required_in_the_tool_schema(self):
+        tools = {t.name: t for t in await mcp.list_tools()}
+        for name in ("request_quotes", "book_deals"):
+            required = tools[name].inputSchema.get("required", [])
+            assert {"flight_start", "flight_end"} <= set(required), name
