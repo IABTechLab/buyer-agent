@@ -200,6 +200,17 @@ initialized -> brief_received -> budget_allocated -> researching ->
 awaiting_approval -> executing_bookings -> completed
 ```
 
+### Bookings Held by a Seller
+
+A seller with an approval gate on bookings answers with HTTP 202 instead of a deal. The flow keeps those bookings in `seller_pending_approvals` and still ends `completed` (its own work is done), but the booking job (`GET /bookings/{job_id}`) reports `pending_seller_approval` when nothing booked and at least one booking is held:
+
+```
+awaiting_approval -> executing_bookings -> pending_seller_approval
+pending_seller_approval -> completed | failed | pending_seller_approval   (POST /bookings/{job_id}/resubmit)
+```
+
+`POST /bookings/{job_id}/resubmit` re-posts each held booking exactly as it was held. Approved ones become booked lines, rejected or expired ones are reported as failures, and undecided ones stay held.
+
 ### Recovery Paths
 
 Both `validation_failed` and `failed` can transition back to `initialized`, allowing the campaign to be retried from scratch.

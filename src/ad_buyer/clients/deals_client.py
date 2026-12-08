@@ -134,14 +134,30 @@ class DealBookingPendingApproval(Exception):  # noqa: N818 - an outcome, not an 
         approval_id: The seller's approval request id.
         message: The seller's human-readable message.
         body: The full 202 response body.
+        booking_request: The booking request the seller is holding. The
+            seller's approval covers its terms (audience plan included), so
+            a re-submission must send exactly this request.
+        degradation_log: Audience-plan degradation that produced
+            ``booking_request``'s plan, filled in by the orchestrator's
+            booking wrappers (empty when the plan went out as briefed).
     """
 
-    def __init__(self, *, quote_id: str, approval_id: str, message: str, body: dict[str, Any]):
+    def __init__(
+        self,
+        *,
+        quote_id: str,
+        approval_id: str,
+        message: str,
+        body: dict[str, Any],
+        booking_request: Any = None,
+    ):
         super().__init__(message or f"Booking of quote {quote_id} is pending seller approval")
         self.quote_id = quote_id
         self.approval_id = approval_id
         self.message = message
         self.body = body
+        self.booking_request = booking_request
+        self.degradation_log: list[Any] = []
 
 
 class DealsClient:
@@ -309,6 +325,7 @@ class DealsClient:
                 approval_id=str(payload.get("approval_id") or ""),
                 message=str(payload.get("message") or ""),
                 body=payload,
+                booking_request=booking_request,
             )
         wire_response = WireDealBookingResponse.model_validate(payload)
         result = from_wire_deal_booking_response(wire_response)

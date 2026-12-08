@@ -18,6 +18,7 @@ from ad_buyer.clients.deals_client import (
     DealsClient,
     DealsClientError,
 )
+from ad_buyer.models.audience_plan import AudiencePlan, AudienceRef, ComplianceContext
 from ad_buyer.models.deals import (
     DealBookingRequest,
     DealResponse,
@@ -147,6 +148,8 @@ class TestSelectAndBookPendingApproval:
                 "seller_url": SELLER_URL,
                 "reserved_spend": 500.0,
                 "message": "held",
+                # No audience plan: the held request is just the quote.
+                "booking_request": {"quote_id": "qt-held"},
             }
         ]
         # Spend is reserved, not spent.
@@ -245,6 +248,220 @@ class TestResubmitPendingBooking:
         out = await orchestrator.resubmit_pending_booking(self.PENDING)
         assert out["status"] == "error"
         assert out["error_code"] == "internal"
+
+
+def _plan(with_extension: bool = True) -> AudiencePlan:
+    ref = dict(taxonomy="iab-audience", version="1.1", source="explicit")
+    return AudiencePlan(
+        primary=AudienceRef(type="standard", identifier="3-7", **ref),
+        extensions=(
+            [
+                AudienceRef(
+                    type="agentic",
+                    identifier="emb://buyer.example.com/x",
+                    taxonomy="agentic-audiences",
+                    version="draft-2026-01",
+                    source="explicit",
+                    compliance_context=ComplianceContext(
+                        jurisdiction="US", consent_framework="IAB-TCFv2"
+                    ),
+                )
+            ]
+            if with_extension
+            else []
+        ),
+        rationale="test",
+    )
+
+
+def _unsupported_extensions() -> DealsClientError:
+    return DealsClientError(
+        message="Seller API error 400: audience_plan_unsupported",
+        status_code=400,
+        error_code="audience_plan_unsupported",
+        detail="",
+        unsupported=[{"path": "extensions[0]", "reason": "extensions not supported"}],
+    )
+
+
+def _held(request: DealBookingRequest) -> DealBookingPendingApproval:
+    return DealBookingPendingApproval(
+        quote_id=request.quote_id,
+        approval_id="apr-123",
+        message="held",
+        body=PENDING_BODY,
+        booking_request=request,
+    )
+
+
+class TestHeldBookingKeepsItsTerms:
+    """The seller's approval covers the terms it was asked for, audience plan
+    included, so a re-submission must send exactly the held request."""
+
+    @pytest.mark.asyncio
+    async def test_client_hold_carries_the_request_sent(self):
+        c = _client(lambda req: httpx.Response(202, json=PENDING_BODY))
+        request = DealBookingRequest(quote_id="qt-held", audience_plan=_plan())
+        with pytest.raises(DealBookingPendingApproval) as info:
+            await c.book_deal(request)
+        assert info.value.booking_request is request
+        await c.close()
+
+    @pytest.mark.asyncio
+    async def test_resubmit_sends_the_held_audience_plan(self, orchestrator, clients):
+        plan = _plan()
+        mock = orchestrator._deals_client_factory(SELLER_URL)
+
+        async def _book(request):
+            raise _held(request)
+
+        mock.book_deal.side_effect = _book
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=[_quote("qt-held", "seller-a")],
+            budget=10_000.0,
+            count=1,
+            quote_seller_map={"qt-held": SELLER_URL},
+            audience_plan=plan,
+        )
+        (entry,) = selection.pending_approvals
+        assert entry["booking_request"]["audience_plan"]["audience_plan_id"] == (
+            plan.audience_plan_id
+        )
+
+        mock.book_deal.side_effect = None
+        mock.book_deal.return_value = _deal()
+        out = await orchestrator.resubmit_pending_booking(entry)
+
+        assert out["status"] == "booked"
+        sent = mock.book_deal.call_args.args[0]
+        assert sent.quote_id == "qt-held"
+        assert sent.audience_plan is not None
+        assert sent.audience_plan.audience_plan_id == plan.audience_plan_id
+        assert sent.audience_plan.model_dump() == plan.model_dump()
+
+    @pytest.mark.asyncio
+    async def test_hold_on_degraded_retry_keeps_degraded_plan_and_log(self, orchestrator, clients):
+        plan = _plan()
+        mock = orchestrator._deals_client_factory(SELLER_URL)
+        calls: list[DealBookingRequest] = []
+
+        async def _book(request):
+            calls.append(request)
+            if len(calls) == 1:
+                raise _unsupported_extensions()
+            raise _held(request)
+
+        mock.book_deal.side_effect = _book
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=[_quote("qt-held", "seller-a")],
+            budget=10_000.0,
+            count=1,
+            quote_seller_map={"qt-held": SELLER_URL},
+            audience_plan=plan,
+        )
+        assert selection.failed_bookings == []
+        (entry,) = selection.pending_approvals
+        degraded = calls[1].audience_plan
+        assert degraded.extensions == []
+        assert entry["booking_request"]["audience_plan"]["audience_plan_id"] == (
+            degraded.audience_plan_id
+        )
+        assert entry["degradation_log"], "the degradation that produced the held plan is kept"
+
+        mock.book_deal.side_effect = None
+        mock.book_deal.return_value = _deal()
+        out = await orchestrator.resubmit_pending_booking(entry)
+        sent = mock.book_deal.call_args.args[0]
+        assert sent.audience_plan.audience_plan_id == degraded.audience_plan_id
+        assert out["degradation_log"] == entry["degradation_log"]
+
+    @pytest.mark.asyncio
+    async def test_entry_without_booking_request_still_resubmits_quote(self, orchestrator, clients):
+        # Jobs stored before this change have no booking_request.
+        orchestrator._deals_client_factory(SELLER_URL).book_deal.return_value = _deal()
+        out = await orchestrator.resubmit_pending_booking(
+            {"quote_id": "qt-held", "approval_id": "a", "seller_url": SELLER_URL}
+        )
+        assert out["status"] == "booked"
+        sent = clients[SELLER_URL].book_deal.call_args.args[0]
+        assert sent == DealBookingRequest(quote_id="qt-held")
+
+
+class TestResubmitEndpoint:
+    """POST /bookings/{job_id}/resubmit finishes held bookings."""
+
+    @pytest.fixture
+    def api(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+
+        from ad_buyer.auth.factory import get_operator_key_service, reset_operator_key_service
+        from ad_buyer.config.settings import get_settings
+        from ad_buyer.interfaces.api import main as api_module
+        from ad_buyer.models.api_key import OperatorApiKeyCreateRequest
+
+        db_url = f"sqlite:///{tmp_path / 'api.db'}"
+        monkeypatch.setenv("DATABASE_URL", db_url)
+        monkeypatch.setenv("API_KEY", "")
+        get_settings.cache_clear()
+        reset_operator_key_service()
+        key = (
+            get_operator_key_service(db_url, force_new=True)
+            .create_operator_key(OperatorApiKeyCreateRequest(label="t"))
+            .api_key
+        )
+        monkeypatch.setattr(api_module, "_persist_job", lambda job_id, job: None)
+        added: list[str] = []
+        yield api_module, TestClient(api_module.app), {"X-Api-Key": key}, added
+        for job_id in added:
+            api_module.jobs.pop(job_id, None)
+        reset_operator_key_service()
+        get_settings.cache_clear()
+
+    def _job(self, api_module, added, job_id, *, held, flow):
+        api_module.jobs[job_id] = {
+            "status": "pending_seller_approval",
+            "seller_pending_approvals": held,
+            "booked_lines": [],
+            "errors": [],
+            "_flow": flow,
+            "created_at": "2026-12-08T00:00:00+00:00",
+            "updated_at": "2026-12-08T00:00:00+00:00",
+        }
+        added.append(job_id)
+
+    def test_resubmit_updates_job(self, api):
+        api_module, client, headers, added = api
+        flow = SimpleNamespace(
+            state=SimpleNamespace(booked_lines=[], seller_pending_approvals=[], errors=[]),
+        )
+
+        def _resubmit():
+            flow.state.seller_pending_approvals = []
+            return {"status": "failed", "booked": 0, "failed": [{"product_id": "p"}]}
+
+        flow.resubmit_seller_approvals = _resubmit
+        self._job(api_module, added, "job-held", held=[{"quote_id": "q"}], flow=flow)
+
+        r = client.post("/bookings/job-held/resubmit", headers=headers)
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "failed"
+        assert api_module.jobs["job-held"]["status"] == "failed"
+        assert api_module.jobs["job-held"]["seller_pending_approvals"] == []
+
+    def test_job_with_nothing_held_is_400(self, api):
+        api_module, client, headers, added = api
+        self._job(api_module, added, "job-none", held=[], flow=object())
+        r = client.post("/bookings/job-none/resubmit", headers=headers)
+        assert r.status_code == 400
+
+    def test_unknown_job_is_404(self, api):
+        _, client, headers, _ = api
+        assert client.post("/bookings/nope/resubmit", headers=headers).status_code == 404
+
+    def test_requires_operator_key(self, api):
+        api_module, client, _, added = api
+        self._job(api_module, added, "job-auth", held=[{"quote_id": "q"}], flow=object())
+        assert client.post("/bookings/job-auth/resubmit").status_code == 401
 
 
 class TestJobStatusAndChat:

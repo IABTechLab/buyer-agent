@@ -407,6 +407,42 @@ async def approve_all_recommendations(
     )
 
 
+@app.post("/bookings/{job_id}/resubmit", tags=["Bookings"])
+async def resubmit_held_bookings(
+    job_id: str,
+    _operator=Depends(require_operator_key),
+) -> dict[str, Any]:
+    """Re-submit the bookings a seller is holding for its operator's approval.
+
+    Call this after the seller has decided (the job lists the held bookings
+    in ``seller_pending_approvals``). Each one is re-posted exactly as it
+    was held, audience plan included. Approved bookings become booked lines;
+    rejected or expired ones are dropped and reported; undecided ones stay
+    held. The job status is updated as for ``approve``.
+    """
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = jobs[job_id]
+    if not job.get("seller_pending_approvals"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Job has no bookings held for seller approval. Current status: {job['status']}"
+            ),
+        )
+
+    # Flow must still be resident: it holds the recommendations and the
+    # orchestrator that re-books through the seller.
+    if not job.get("_flow"):
+        raise HTTPException(
+            status_code=500,
+            detail="Flow state not available. Job may have expired.",
+        )
+
+    return await booking_service.resubmit(job_id, job, persist=_persist_job)
+
+
 @app.get("/bookings", tags=["Bookings"])
 async def list_bookings(
     status: str | None = None,

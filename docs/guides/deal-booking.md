@@ -423,11 +423,13 @@ from ad_buyer.clients.deals_client import DealBookingPendingApproval
 try:
     deal = await client.book_deal(DealBookingRequest(quote_id=quote_id))
 except DealBookingPendingApproval as held:
-    # Re-submit the same quote_id once the seller's operator has decided.
+    # Re-submit held.booking_request once the seller's operator has decided.
     print(f"Held for approval {held.approval_id}")
 ```
 
-The multi-seller orchestrator keeps held bookings in `DealSelection.pending_approvals` rather than `failed_bookings`. Each one takes a deal slot and reserves its minimum spend. Re-submit one with `MultiSellerOrchestrator.resubmit_pending_booking(entry)`, which returns:
+The seller's approval covers the terms it was asked for, audience plan included, so a re-submission must send the same request. `held.booking_request` is the request the seller is holding.
+
+The multi-seller orchestrator keeps held bookings in `DealSelection.pending_approvals` rather than `failed_bookings`. Each one takes a deal slot and reserves its minimum spend, and keeps the request that was held in `booking_request` (with the audience plan actually sent: the original, or the degraded one after an `audience_plan_unsupported` retry, whose log is kept in `degradation_log`). Re-submit one with `MultiSellerOrchestrator.resubmit_pending_booking(entry)`, which re-posts that request and returns:
 
 | `status` | Meaning |
 |---|---|
@@ -437,7 +439,9 @@ The multi-seller orchestrator keeps held bookings in `DealSelection.pending_appr
 | `expired` | 410 `quote_expired`; stop and re-quote |
 | `error` | Any other failure |
 
-`DealBookingFlow` reports a run where nothing booked but a seller is holding a booking as `pending_seller_approval`, not `failed`. The booking job (`GET /bookings/{job_id}`) shows the same status and lists the held bookings in `seller_pending_approvals`.
+`DealBookingFlow` reports a run where nothing booked but a seller is holding a booking as `pending_seller_approval`, not `failed`. The booking job (`GET /bookings/{job_id}`) shows the same status and lists the held bookings in `seller_pending_approvals`; this applies to auto-approved jobs as well.
+
+Once the seller has decided, finish the job with `POST /bookings/{job_id}/resubmit`. It re-submits every held booking: approved ones become booked lines, rejected or expired ones are reported as failures, and undecided ones stay held (call it again later). The job status is updated to `completed`, `failed` or `pending_seller_approval` as for the approve endpoints.
 
 ### DealStore Persistence Errors
 

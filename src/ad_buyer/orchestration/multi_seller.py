@@ -1873,16 +1873,27 @@ class MultiSellerOrchestrator:
                 # re-submit once the seller decides, and reserve its spend.
                 reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
                 remaining_budget -= reserved
-                pending_approvals.append(
-                    {
-                        "quote_id": nq.quote_id,
-                        "approval_id": pending.approval_id,
-                        "seller_id": nq.seller_id,
-                        "seller_url": seller_url,
-                        "reserved_spend": reserved,
-                        "message": pending.message,
-                    }
+                held_request = pending.booking_request or DealBookingRequest(
+                    quote_id=nq.quote_id, audience_plan=audience_plan
                 )
+                entry = {
+                    "quote_id": nq.quote_id,
+                    "approval_id": pending.approval_id,
+                    "seller_id": nq.seller_id,
+                    "seller_url": seller_url,
+                    "reserved_spend": reserved,
+                    "message": pending.message,
+                    # The seller's approval covers the terms it was asked
+                    # for, audience plan included (original or degraded):
+                    # a re-submission sends exactly this request.
+                    "booking_request": held_request.model_dump(mode="json", exclude_none=True),
+                }
+                if pending.degradation_log:
+                    entry["degradation_log"] = [
+                        e.model_dump(mode="json") if hasattr(e, "model_dump") else e
+                        for e in pending.degradation_log
+                    ]
+                pending_approvals.append(entry)
                 logger.info(
                     "Booking of quote %s held by seller %s for approval %s",
                     nq.quote_id,
@@ -1940,8 +1951,10 @@ class MultiSellerOrchestrator:
 
         Call this after the seller's operator has had time to decide (on a
         schedule or a trigger; this method does not wait). It re-posts the
-        same ``quote_id`` with a fresh idempotency key and classifies the
-        seller's answer:
+        request the seller is holding (``booking_request``: the same
+        ``quote_id`` and the same audience plan, original or degraded) with
+        a fresh idempotency key, because the seller's approval covers those
+        terms, and classifies the seller's answer:
 
         - ``booked``: the deal was issued (``deal`` holds the DealResponse).
         - ``pending``: still awaiting the operator; try again later.
@@ -1963,8 +1976,14 @@ class MultiSellerOrchestrator:
             "approval_id": pending.get("approval_id", ""),
         }
         client = self._client_for_booking(pending["seller_url"])
+        held_request = pending.get("booking_request")
+        request = (
+            DealBookingRequest.model_validate(held_request)
+            if held_request
+            else DealBookingRequest(quote_id=quote_id)
+        )
         try:
-            deal = await client.book_deal(DealBookingRequest(quote_id=quote_id))
+            deal = await client.book_deal(request)
         except DealBookingPendingApproval as still_pending:
             outcome["status"] = "pending"
             outcome["approval_id"] = still_pending.approval_id or outcome["approval_id"]
@@ -1979,6 +1998,8 @@ class MultiSellerOrchestrator:
             return outcome
 
         outcome.update(status="booked", deal=deal)
+        if pending.get("degradation_log"):
+            outcome["degradation_log"] = pending["degradation_log"]
         await self._emit(
             EventType.DEAL_BOOKED,
             payload={
@@ -2100,6 +2121,11 @@ class MultiSellerOrchestrator:
         )
         try:
             deal = await client.book_deal(retry_request)
+        except DealBookingPendingApproval as held:
+            # Held on the degraded plan: the hold carries that request, and
+            # the log of what was degraded to get there.
+            held.degradation_log = list(degradation_log)
+            raise
         except DealsClientError as retry_exc:
             # The retry failed too. Per scope: mark seller incompatible for
             # this campaign so the higher-level error path can route around
@@ -2278,6 +2304,10 @@ class MultiSellerOrchestrator:
         except _SellerIncompatibleForCampaign:
             # The retry path already decided incompatibility. Surface
             # unchanged so the caller marks the seller.
+            raise
+        except DealBookingPendingApproval as held:
+            # Held: record the pre-flight drops ahead of any retry-time ones.
+            held.degradation_log = list(preflight_log) + list(held.degradation_log)
             raise
 
         # The combined log: pre-flight drops first, then retry-time drops

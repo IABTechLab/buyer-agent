@@ -1220,6 +1220,121 @@ class TestApprovalAndBooking:
         assert flow.state.execution_status == ExecutionStatus.COMPLETED
         assert flow.state.errors == []
 
+    def _hold_everything(self, flow, mock_orchestrator):
+        """Approve all three recommendations with every booking held (HTTP 202)."""
+        self._setup_pending_approvals(flow)
+
+        async def _held(inventory_requirements, deal_params, budget, max_deals=3):
+            pid = deal_params.product_id
+            return OrchestrationResult(
+                discovered_sellers=[MagicMock(agent_id="seller-1")],
+                quote_results=[],
+                ranked_quotes=[],
+                selection=DealSelection(
+                    booked_deals=[],
+                    failed_bookings=[],
+                    total_spend=0.0,
+                    remaining_budget=budget,
+                    pending_approvals=[
+                        {
+                            "quote_id": f"quote-{pid}",
+                            "approval_id": f"apr-{pid}",
+                            "seller_id": "seller-1",
+                            "seller_url": "http://seller-1",
+                            "reserved_spend": 0.0,
+                            "message": "held",
+                            "booking_request": {"quote_id": f"quote-{pid}"},
+                        }
+                    ],
+                ),
+            )
+
+        mock_orchestrator.orchestrate.side_effect = _held
+        assert flow.approve_all()["status"] == "pending_seller_approval"
+
+    def test_resubmit_books_approved_drops_rejected_keeps_undecided(self, flow, mock_orchestrator):
+        """Resubmitting held bookings: approved -> booked line, rejected -> failed, else held."""
+        self._hold_everything(flow, mock_orchestrator)
+
+        async def _resubmit(entry):
+            quote_id = entry["quote_id"]
+            out = {"quote_id": quote_id, "approval_id": entry["approval_id"]}
+            if quote_id == "quote-prod_a":
+                params = MagicMock(
+                    product_id="prod_a",
+                    deal_type="PD",
+                    target_cpm=12.0,
+                    impressions=500000,
+                    flight_start="2026-04-01",
+                    flight_end="2026-04-30",
+                )
+                return {**out, "status": "booked", "deal": _make_seller_deal_response(params)}
+            if quote_id == "quote-prod_b":
+                return {**out, "status": "rejected", "error_code": "booking_rejected"}
+            return {**out, "status": "pending", "approval_id": "apr-new"}
+
+        mock_orchestrator.resubmit_pending_booking.side_effect = _resubmit
+
+        result = flow.resubmit_seller_approvals()
+
+        # Each held entry is passed back as held (same request).
+        sent = [c.args[0] for c in mock_orchestrator.resubmit_pending_booking.call_args_list]
+        assert [e["booking_request"]["quote_id"] for e in sent] == [
+            "quote-prod_a",
+            "quote-prod_b",
+            "quote-prod_c",
+        ]
+        assert result["status"] == "success"
+        assert result["booked"] == 1
+        assert [b.deal_id for b in flow.state.booked_lines] == ["SELLER-DEAL-prod_a"]
+        assert flow.state.booked_lines[0].seller_id == "seller-1"
+        assert [f["product_id"] for f in result["failed"]] == ["prod_b"]
+        # The undecided one stays held, with the seller's latest approval id.
+        assert [
+            (e["product_id"], e["approval_id"]) for e in flow.state.seller_pending_approvals
+        ] == [("prod_c", "apr-new")]
+        assert result["pending_seller_approval"] == flow.state.seller_pending_approvals
+        assert {r["status"] for r in result["resubmitted"]} == {"booked", "rejected", "pending"}
+        assert all("deal" not in r for r in result["resubmitted"])
+
+    def test_resubmit_all_undecided_stays_pending(self, flow, mock_orchestrator):
+        self._hold_everything(flow, mock_orchestrator)
+
+        async def _pending(entry):
+            return {
+                "quote_id": entry["quote_id"],
+                "approval_id": entry["approval_id"],
+                "status": "pending",
+            }
+
+        mock_orchestrator.resubmit_pending_booking.side_effect = _pending
+        result = flow.resubmit_seller_approvals()
+        assert result["status"] == "pending_seller_approval"
+        assert len(flow.state.seller_pending_approvals) == 3
+        assert flow.state.booked_lines == []
+
+    def test_resubmit_all_rejected_is_failed(self, flow, mock_orchestrator):
+        self._hold_everything(flow, mock_orchestrator)
+
+        async def _rejected(entry):
+            return {
+                "quote_id": entry["quote_id"],
+                "approval_id": entry["approval_id"],
+                "status": "expired",
+                "error_code": "quote_expired",
+            }
+
+        mock_orchestrator.resubmit_pending_booking.side_effect = _rejected
+        result = flow.resubmit_seller_approvals()
+        assert result["status"] == "failed"
+        assert flow.state.seller_pending_approvals == []
+        assert len(result["failed"]) == 3
+
+    def test_resubmit_with_nothing_held_calls_no_seller(self, flow, mock_orchestrator):
+        result = flow.resubmit_seller_approvals()
+        assert result["resubmitted"] == []
+        mock_orchestrator.resubmit_pending_booking.assert_not_called()
+
     def test_orchestrate_called_once_per_approved_recommendation(self, flow, mock_orchestrator):
         """Composition: one orchestrate call per approved recommendation.
 

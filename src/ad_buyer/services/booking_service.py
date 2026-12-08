@@ -145,13 +145,17 @@ async def execute_booking(
 
         if auto_approve:
             # same reason as kickoff -- offload sync work.
-            await asyncio.to_thread(flow.approve_all)
+            result = await asyncio.to_thread(flow.approve_all)
             _merge_flow_errors(job, flow)
             job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
             job["seller_pending_approvals"] = list(
                 getattr(flow.state, "seller_pending_approvals", None) or []
             )
-            job["status"] = "completed"
+            # Same mapping as the approve endpoints: a run where every
+            # booking is held is pending_seller_approval, not completed.
+            job["status"] = (
+                _job_status_from_result(result) if isinstance(result, dict) else "completed"
+            )
         else:
             job["status"] = "awaiting_approval"
             if not job["recommendations"]:
@@ -163,7 +167,7 @@ async def execute_booking(
                     "research produced no bookable recommendations; approval will book nothing"
                 )
 
-        job["progress"] = 1.0 if job["status"] == "completed" else 0.9
+        job["progress"] = 0.9 if job["status"] == "awaiting_approval" else 1.0
         job["updated_at"] = utc_now().isoformat()
         persist(job_id, job)
 
@@ -249,4 +253,27 @@ async def approve_all(
     job["progress"] = 1.0
     persist(job_id, job)
 
+    return result
+
+
+async def resubmit(
+    job_id: str,
+    job: dict[str, Any],
+    persist: Callable[[str, dict[str, Any]], None],
+) -> dict[str, Any]:
+    """Re-submit the bookings a seller is holding for approval.
+
+    Runs ``DealBookingFlow.resubmit_seller_approvals`` (sync, it books
+    through the orchestrator) off the event loop, then updates the job the
+    same way the approve endpoints do.
+    """
+    flow = job["_flow"]
+    result = await asyncio.to_thread(flow.resubmit_seller_approvals)
+    _merge_flow_errors(job, flow)
+
+    job["status"] = _job_status_from_result(result)
+    job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
+    job["seller_pending_approvals"] = list(flow.state.seller_pending_approvals)
+    job["updated_at"] = utc_now().isoformat()
+    persist(job_id, job)
     return result
