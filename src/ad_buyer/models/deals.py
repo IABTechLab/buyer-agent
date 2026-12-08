@@ -16,9 +16,10 @@ Extended with linear TV support (Option C hybrid approach):
 - GRP/demo fields on TermsInfo
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .audience_plan import AudiencePlan
+from .currency import DEFAULT_CURRENCY, normalize_currency_code
 from .linear_tv import LinearTVParams, LinearTVQuoteDetails
 
 # ---------------------------------------------------------------------------
@@ -123,6 +124,9 @@ class QuoteRequest(BaseModel):
     flight_start: str | None = None
     flight_end: str | None = None
     target_cpm: float | None = None
+    #: ISO 4217 currency of ``target_cpm`` (and a linear TV ``target_cpp``):
+    #: the campaign's currency, which the seller's quote must also be in.
+    currency: str = DEFAULT_CURRENCY
     buyer_identity: BuyerIdentityPayload | None = None
     agent_url: str | None = None
 
@@ -138,6 +142,11 @@ class QuoteRequest(BaseModel):
     # Wire-format serialization is governed by the seller-side contract
     # (see §14a/14b for the agreed JSON shape).
     audience_plan: AudiencePlan | None = None
+
+    @field_validator("currency")
+    @classmethod
+    def _iso_currency(cls, value: str) -> str:
+        return normalize_currency_code(value)
 
 
 class DealBookingRequest(BaseModel):

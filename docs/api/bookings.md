@@ -42,12 +42,19 @@ Start a new booking workflow. The flow runs in the background; poll `GET /bookin
 |-------|------|----------|-------------|
 | `name` | `string` (1-100 chars) | yes | Campaign name |
 | `objectives` | `list[string]` (min 1) | yes | Campaign objectives (e.g. `brand_awareness`, `reach`, `conversions`) |
-| `budget` | `float` (> 0) | yes | Total campaign budget |
+| `budget` | `float` (> 0) | yes | Total campaign budget, in `currency` |
 | `start_date` | `string` (YYYY-MM-DD) | yes | Campaign start date |
 | `end_date` | `string` (YYYY-MM-DD) | yes | Campaign end date |
 | `target_audience` | `object` | yes | Audience targeting specification |
-| `kpis` | `object` | no | Key performance indicators |
+| `kpis` | `object` | no | Key performance indicators. `kpis.max_cpm` (most the buyer will pay) and `kpis.target_cpm` (opening offer) are in `currency` |
 | `channels` | `list[string]` | no | Preferred channels (e.g. `branding`, `ctv`, `mobile_app`, `performance`) |
+| `currency` | `string` (ISO 4217) | no | Currency of the budget and CPM limits. Default `USD` |
+
+#### Currency
+
+Every price the buyer sends to a seller (quote target, negotiation offer) is labelled with the brief's `currency`. A seller that quotes or counters in a different currency is skipped with `currency_mismatch`; prices in different currencies are never compared and there is no exchange-rate conversion.
+
+`kpis.max_cpm_usd` and `kpis.target_cpm_usd` are still read for a USD brief. On a brief in any other currency they are rejected with 422, because they are dollar amounts; use `kpis.max_cpm` and `kpis.target_cpm`.
 
 ### Response --- `BookingResponse`
 

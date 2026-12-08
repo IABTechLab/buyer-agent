@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from ... import __version__
@@ -21,6 +21,7 @@ from ...auth.dependencies import require_operator_key
 from ...clients.meta_ads_client import MetaAdsClient
 from ...clients.opendirect_client import OpenDirectClient
 from ...config.settings import settings
+from ...models.currency import DEFAULT_CURRENCY, normalize_currency_code
 from ...services import booking_service
 from ...storage import DealStore
 from ...storage.order_store import OrderStore
@@ -205,6 +206,28 @@ class CampaignBrief(BaseModel):
     target_audience: dict[str, Any]
     kpis: dict[str, Any] = Field(default_factory=dict)
     channels: list[str] | None = None
+    currency: str = Field(
+        default=DEFAULT_CURRENCY,
+        description=(
+            "ISO 4217 currency of the budget and of kpis.max_cpm / kpis.target_cpm. "
+            "Sellers must quote in it; prices in other currencies are not compared."
+        ),
+    )
+
+    @field_validator("currency")
+    @classmethod
+    def _iso_currency(cls, value: str) -> str:
+        return normalize_currency_code(value)
+
+    @model_validator(mode="after")
+    def _usd_limits_need_usd(self) -> "CampaignBrief":
+        usd_keys = sorted(k for k in ("max_cpm_usd", "target_cpm_usd") if k in self.kpis)
+        if usd_keys and self.currency != DEFAULT_CURRENCY:
+            raise ValueError(
+                f"kpis.{', kpis.'.join(usd_keys)} are USD amounts but the brief is in "
+                f"{self.currency}; use kpis.max_cpm / kpis.target_cpm instead"
+            )
+        return self
 
 
 class BookingRequest(BaseModel):
