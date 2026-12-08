@@ -821,3 +821,61 @@ class TestSubstituteRequiresApproval:
         result = await _orchestrate(orch, _deal_params(product_id="prod-a"))
 
         assert len(result.selection.booked_deals) == 1
+
+    @pytest.mark.asyncio
+    async def test_negotiated_requote_of_a_substitute_is_held(
+        self, mock_deals_client_factory, mock_event_bus
+    ):
+        """A substitute negotiated down below the ceiling is still not booked.
+
+        The negotiated re-quote joins the pool as a fresh quote; it comes from
+        the substituted seller, so it is held like the original quote.
+        """
+        from ad_buyer.orchestration.multi_seller import InventoryRequirements
+
+        negotiation_client = AsyncMock()
+        negotiation_client.submit_proposal = AsyncMock(
+            return_value={
+                "proposal_id": "prop-1",
+                "recommendation": "accept",
+                "status": "accepted",
+                "counter_terms": None,
+            }
+        )
+        catalogs = {SELLER_B_URL: [_catalog_product(product_id="prod-ros", name="Standard ROS")]}
+        orch = MultiSellerOrchestrator(
+            registry_client=AsyncMock(),
+            deals_client_factory=mock_deals_client_factory,
+            event_bus=mock_event_bus,
+            quote_normalizer=QuoteNormalizer(),
+            quote_timeout=5.0,
+            catalog_client_factory=_catalog_factory(catalogs),
+            negotiation_client=negotiation_client,
+            negotiation_config=NegotiationConfig(enabled=True, band=1.5, max_rounds=3),
+        )
+        orch._registry.discover_sellers = AsyncMock(
+            return_value=[_seller_card("seller-b", SELLER_B_URL)]
+        )
+        client_b = mock_deals_client_factory(SELLER_B_URL)
+        client_b.request_quote.side_effect = [
+            _quote(quote_id="q-high", seller_id="seller-b", product_id="prod-ros", final_cpm=14.0),
+            _quote(quote_id="q-neg", seller_id="seller-b", product_id="prod-ros", final_cpm=10.0),
+        ]
+        client_b.book_deal.return_value = _deal("q-neg", "prod-ros", 10.0)
+
+        result = await orch.orchestrate(
+            inventory_requirements=InventoryRequirements(
+                media_type="display", deal_types=["PD"], max_cpm=12.0
+            ),
+            deal_params=_deal_params(product_id="prod-hp", product_name="HP"),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        assert result.negotiations[0]["outcome"] == "accepted"
+        assert "q-neg" in [q.quote_id for q in result.ranked_quotes]
+        assert result.selection.booked_deals == []
+        client_b.book_deal.assert_not_called()
+        held = {f["quote_id"]: f for f in result.selection.failed_bookings}
+        assert held["q-neg"]["error_code"] == "product_substitution_requires_approval"
+        assert held["q-neg"]["substitute_product_id"] == "prod-ros"
