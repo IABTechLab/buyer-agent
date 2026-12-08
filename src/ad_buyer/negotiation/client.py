@@ -157,6 +157,7 @@ class NegotiationClient:
         strategy: NegotiationStrategy,
         negotiation_enabled: bool = True,
         quote_id: str | None = None,
+        currency: str = "USD",
     ) -> NegotiationSession:
         """Start a negotiation by sending the first counter-offer.
 
@@ -201,6 +202,7 @@ class NegotiationClient:
             proposal_id=proposal_id,
             quote_id=quote_id,
             buyer_price=initial_price,
+            currency=currency,
         ).model_dump(mode="json", exclude_none=True)
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
@@ -215,6 +217,7 @@ class NegotiationClient:
             current_seller_price=data.get("seller_price", data.get("current_price", 0.0)),
             our_last_offer=initial_price,
             quote_id=quote_id,
+            currency=currency,
             rounds=[],
         )
 
@@ -225,6 +228,7 @@ class NegotiationClient:
             seller_price=data.get("seller_price", data.get("current_price", 0.0)),
             action=data.get("action", "counter"),
             rationale=data.get("rationale", ""),
+            currency=data.get("currency"),
         )
         session.rounds.append(round_result)
 
@@ -258,6 +262,7 @@ class NegotiationClient:
             negotiation_id=session.negotiation_id,
             quote_id=session.quote_id,
             buyer_price=price,
+            currency=session.currency,
         ).model_dump(mode="json", exclude_none=True)
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
@@ -271,6 +276,7 @@ class NegotiationClient:
             seller_price=data.get("seller_price", data.get("current_price", 0.0)),
             action=data.get("action", "counter"),
             rationale=data.get("rationale", ""),
+            currency=data.get("currency"),
         )
 
         # Update session state
@@ -308,6 +314,7 @@ class NegotiationClient:
             negotiation_id=session.negotiation_id,
             quote_id=session.quote_id,
             buyer_price=session.current_seller_price,
+            currency=session.currency,
         ).model_dump(mode="json", exclude_none=True)
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:

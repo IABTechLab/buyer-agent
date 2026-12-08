@@ -13,7 +13,7 @@ from typing import Any, Literal
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from ... import __version__
@@ -21,6 +21,7 @@ from ...auth.dependencies import require_operator_key
 from ...clients.meta_ads_client import MetaAdsClient
 from ...clients.opendirect_client import OpenDirectClient
 from ...config.settings import settings
+from ...models.currency import DEFAULT_CURRENCY, normalize_currency_code, usd_named_limits_error
 from ...services import booking_service
 from ...storage import DealStore
 from ...storage.order_store import OrderStore
@@ -214,6 +215,13 @@ class CampaignBrief(BaseModel):
             "Omit to use the per-channel defaults."
         ),
     )
+    currency: str = Field(
+        default=DEFAULT_CURRENCY,
+        description=(
+            "ISO 4217 currency of the budget and of kpis.max_cpm / kpis.target_cpm. "
+            "Sellers must quote in it; prices in other currencies are not compared."
+        ),
+    )
 
     @field_validator("deal_types", mode="before")
     @classmethod
@@ -230,6 +238,18 @@ class CampaignBrief(BaseModel):
             if item not in normalized:
                 normalized.append(item)
         return normalized
+
+    @field_validator("currency")
+    @classmethod
+    def _iso_currency(cls, value: str) -> str:
+        return normalize_currency_code(value)
+
+    @model_validator(mode="after")
+    def _usd_limits_need_usd(self) -> "CampaignBrief":
+        error = usd_named_limits_error(self.kpis, self.currency)
+        if error:
+            raise ValueError(error)
+        return self
 
 
 class BookingRequest(BaseModel):

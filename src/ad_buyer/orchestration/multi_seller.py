@@ -316,6 +316,13 @@ class InventoryRequirements:
     audience_strictness: AudienceStrictness | None = None
 
 
+def _currency_mismatch(seller_currency: str, campaign_currency: str) -> str:
+    return (
+        f"currency_mismatch: seller priced in {seller_currency}, campaign is in "
+        f"{campaign_currency}; prices in different currencies are not compared"
+    )
+
+
 @dataclass
 class DealParams:
     """Parameters for requesting quotes from sellers.
@@ -356,6 +363,9 @@ class DealParams:
             sells (the catalog's ``ext.deal_types``), and a seller whose
             product sells none of them is skipped with a
             ``deal_type_not_supported`` error. None keeps ``deal_type``.
+        currency: ISO 4217 currency of the campaign. Every price the buyer
+            sends is labelled with it, and its CPM ceiling is in it; a
+            seller price in another currency is never compared with them.
     """
 
     product_id: str
@@ -370,6 +380,7 @@ class DealParams:
     channel: str | None = None
     preferred_deal_types: list[str] | None = None
     allow_product_substitution: bool = False
+    currency: str = "USD"
 
 
 def _product_deal_types(product: Any) -> list[str]:
@@ -1396,6 +1407,7 @@ class MultiSellerOrchestrator:
                     flight_start=deal_params.flight_start,
                     flight_end=deal_params.flight_end,
                     target_cpm=deal_params.target_cpm,
+                    currency=deal_params.currency,
                     media_type=media_type,
                     audience_plan=deal_params.audience_plan,
                 )
@@ -1425,6 +1437,15 @@ class MultiSellerOrchestrator:
                     seller.agent_id,
                     cpm_display,
                 )
+
+                if quote.pricing.currency != deal_params.currency:
+                    return SellerQuoteResult(
+                        seller_id=seller.agent_id,
+                        seller_url=seller_url,
+                        quote=None,
+                        deal_type=deal_type,
+                        error=_currency_mismatch(quote.pricing.currency, deal_params.currency),
+                    )
 
                 return SellerQuoteResult(
                     seller_id=seller.agent_id,
@@ -1775,6 +1796,7 @@ class MultiSellerOrchestrator:
             # quote that gets booked. DealBookingRequest has no negotiation_id,
             # so the quote is the only correlation key the contract offers.
             quote_id=quote.quote_id,
+            currency=deal_params.currency,
         )
 
         agreed: float | None = None
@@ -1826,6 +1848,12 @@ class MultiSellerOrchestrator:
                 record, rounds_used, open_price, price, str(action)
             )
 
+            round_currency = getattr(round_result, "currency", None)
+            if round_currency and round_currency != deal_params.currency:
+                record["outcome"] = "currency_mismatch"
+                record["error"] = _currency_mismatch(round_currency, deal_params.currency)
+                break
+
             if action == "accept":
                 # Seller accepted our standing offer. Guard the invariant
                 # anyway: never treat an above-ceiling echo as agreement.
@@ -1872,6 +1900,7 @@ class MultiSellerOrchestrator:
                         flight_start=deal_params.flight_start,
                         flight_end=deal_params.flight_end,
                         target_cpm=agreed,
+                        currency=deal_params.currency,
                         media_type=deal_params.media_type,
                         audience_plan=deal_params.audience_plan,
                     )
@@ -1887,6 +1916,12 @@ class MultiSellerOrchestrator:
             logger.warning("Post-negotiation re-quote failed for seller %s: %s", seller_id, reason)
             record["outcome"] = "requote_failed"
             record["error"] = reason
+            await self._emit_negotiation_concluded(record)
+            return None, record
+
+        if requote is not None and requote.pricing.currency != deal_params.currency:
+            record["outcome"] = "requote_currency_mismatch"
+            record["error"] = _currency_mismatch(requote.pricing.currency, deal_params.currency)
             await self._emit_negotiation_concluded(record)
             return None, record
 

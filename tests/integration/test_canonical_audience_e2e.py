@@ -165,6 +165,7 @@ def _booked_orchestration_result(
     deal.quote_id = f"quote-{deal_id}"
     deal.pricing = MagicMock()
     deal.pricing.final_cpm = 12.50
+    deal.pricing.currency = "USD"
     deal.terms = MagicMock()
     deal.terms.impressions = 500_000
     return OrchestrationResult(
