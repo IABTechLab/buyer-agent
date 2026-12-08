@@ -1081,10 +1081,10 @@ async def request_quotes(
     target_cpm: float = 0,
     seller_url: str | None = None,
 ) -> str:
-    """Request price quotes from sellers for a product. Never books.
+    """Request price quotes from sellers for a product.
 
-    Goes through the canonical pipeline (discover -> quote -> rank). Use
-    this before book_deals to preview prices.
+    Goes through the canonical pipeline (discover -> quote -> rank). Quotes
+    only; nothing is booked. Use this before book_deals to preview prices.
 
     Args:
         product_id: Seller product ID (see get_seller_media_kit).

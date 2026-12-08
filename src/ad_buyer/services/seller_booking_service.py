@@ -96,7 +96,7 @@ async def request_quotes(
     requirements: InventoryRequirements,
     params: DealParams,
 ) -> dict[str, Any]:
-    """Discover sellers, request quotes and rank them. Never books."""
+    """Discover sellers, request quotes and rank them, without booking."""
     sellers = await orchestrator.discover_sellers(requirements)
     if not sellers:
         return {

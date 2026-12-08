@@ -46,7 +46,7 @@ enumerated from the live FastMCP registry.
 | `list_pending_approvals` | List approval requests that are awaiting a decision. |
 | `list_ssp_connectors` | List available SSP connectors and their configuration status. |
 | `list_templates` | List available deal and supply path templates. |
-| `request_quotes` | Request price quotes from sellers for a product. Never books. |
+| `request_quotes` | Request price quotes from sellers for a product. |
 | `review_budgets` | Review budget allocation and spend across all campaigns. |
 | `revoke_api_key` | Revoke (remove) an API key for a seller integration. |
 | `run_setup_wizard` | Run the setup wizard and get the current status of all steps. |
