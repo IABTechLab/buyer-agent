@@ -44,6 +44,12 @@ _BUDGET_PATTERNS = (
     # "500k budget", "75,000 USD budget"
     re.compile(_AMOUNT + r"\s*(?:usd\s+|dollars?\s+)?budget\b", re.IGNORECASE),
 )
+# A unit price is not a budget: "$12 CPM" (price word after the amount) or
+# "CPM up to $15" (price word shortly before it, with no budget/spend word
+# in between).
+_PRICE_UNIT = r"\b(?:e?cpm|cpcv|cpc|cpa|cpv)\b"
+_PRICE_AFTER = re.compile(r"\s*" + _PRICE_UNIT, re.IGNORECASE)
+_PRICE_BEFORE = re.compile(_PRICE_UNIT + r"(?:(?!budget|spend)[^$\d]){0,15}\$?\s*$", re.IGNORECASE)
 _ISO_DATE = r"(\d{4}-\d{2}-\d{2})"
 _DATE_RANGE = re.compile(_ISO_DATE + r"\s*(?:to|through|until|-|–|—)\s*" + _ISO_DATE, re.IGNORECASE)
 _QUARTER = re.compile(r"\bQ([1-4])(?:\s*(?:FY\s*)?'?(\d{4}|\d{2})\b)?", re.IGNORECASE)
@@ -64,14 +70,20 @@ def _parse_budget(prompt: str) -> float | None:
     """The budget stated in the prompt, or None when it doesn't state one.
 
     Only amounts marked as money count: a ``$`` sign, or the word budget or
-    spend next to the number. "500k impressions" is not a budget.
+    spend next to the number. "500k impressions" is not a budget, and
+    neither is a unit price such as "$12 CPM" or "CPM up to $15".
     """
     for pattern in _BUDGET_PATTERNS:
-        m = pattern.search(prompt)
-        if m:
+        # Only a bare "$" amount can be a price named just before it; an
+        # amount next to the word budget or spend is the budget.
+        bare_dollar = pattern is _BUDGET_PATTERNS[0]
+        for m in pattern.finditer(prompt):
+            if _PRICE_AFTER.match(prompt, m.end()):
+                continue
+            if bare_dollar and _PRICE_BEFORE.search(prompt, 0, m.start(1)):
+                continue
             amount = float(m.group(1).replace(",", ""))
-            suffix = (m.group(2) or "").lower()
-            amount *= _MULTIPLIERS.get(suffix, 1)
+            amount *= _MULTIPLIERS.get((m.group(2) or "").lower(), 1)
             if amount > 0:
                 return amount
     return None
@@ -85,10 +97,14 @@ def _upcoming(start: date, end: date, today: date, year_given: bool) -> tuple[da
     """Move a yearless period to its next occurrence that hasn't ended.
 
     A period that has already begun starts today rather than in the past.
+    A period with a year that has already ended is returned unchanged, so
+    the caller can refuse it instead of planning a backwards flight.
     """
     if not year_given and end < today:
         start = start.replace(year=start.year + 1)
         end = end.replace(year=end.year + 1)
+    if end < today:
+        return start, end
     return max(start, today), end
 
 
@@ -127,6 +143,35 @@ def _parse_flight(prompt: str, today: date) -> tuple[date, date] | None:
         return _upcoming(date(year, month, 1), _month_end(year, month), today, bool(year_text))
 
     return None
+
+
+def _flight_has_ended(end_date: Any, today: date | None = None) -> bool:
+    """True when ``end_date`` is a date before today. Unparseable is not ended."""
+    try:
+        end = date.fromisoformat(str(end_date))
+    except (TypeError, ValueError):
+        return False
+    return end < (today or date.today())
+
+
+def _validation_failed(
+    brief: dict,
+    prompt: str,
+    flight: str,
+    error: str,
+    assumptions: list[str],
+    total_budget: float | None = None,
+) -> dict[str, Any]:
+    """A plan refused before the crews run, with the reason."""
+    return {
+        "campaign_name": brief.get("name") or prompt[:120],
+        "total_budget": total_budget,
+        "flight": flight,
+        "status": "validation_failed",
+        "approval_required": True,
+        "errors": [error],
+        **({"assumptions": assumptions} if assumptions else {}),
+    }
 
 
 def _next_quarter(today: date) -> tuple[date, date]:
@@ -228,18 +273,27 @@ def run_campaign_plan(prompt: str, brief: dict[str, Any] | None = None) -> dict[
         budget_ok = float(brief.get("budget") or 0) > 0
     except (TypeError, ValueError):
         budget_ok = False
+    flight = f"{brief.get('start_date')} to {brief.get('end_date')}"
     if not budget_ok:
-        return {
-            "campaign_name": brief.get("name") or prompt[:120],
-            "total_budget": None,
-            "flight": f"{brief.get('start_date')} to {brief.get('end_date')}",
-            "status": "validation_failed",
-            "approval_required": True,
-            "errors": [
-                'No budget found in the request. Say how much to spend, for example "$250K".'
-            ],
-            **({"assumptions": assumptions} if assumptions else {}),
-        }
+        return _validation_failed(
+            brief,
+            prompt,
+            flight,
+            'No budget found in the request. Say how much to spend, for example "$250K".',
+            assumptions,
+        )
+
+    # Never plan a flight that is already over.
+    if _flight_has_ended(brief.get("end_date")):
+        return _validation_failed(
+            brief,
+            prompt,
+            flight,
+            f"The requested flight ({flight}) has already ended. Give dates that "
+            "haven't passed yet.",
+            assumptions,
+            total_budget=float(brief["budget"]),
+        )
 
     logger.info("Campaign brief: %s", json.dumps(brief, default=str))
 

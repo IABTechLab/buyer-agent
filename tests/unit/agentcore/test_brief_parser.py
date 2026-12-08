@@ -55,6 +55,25 @@ class TestBudget:
     def test_no_budget_is_none_not_100k(self, prompt):
         assert _parse(prompt)["budget"] is None
 
+    @pytest.mark.parametrize(
+        "prompt,expected",
+        [
+            ("Plan a display campaign at $12 CPM with a budget of $250K for Q1 2027", 250_000),
+            ("Target CPM $8, 500k impressions, budget 40,000, in March", 40_000),
+            ("$15 CPM cap; total spend $40,000 in March", 40_000),
+            ("Budget $250K, CPM up to $15", 250_000),
+            ("max CPM $30, $250K campaign", 250_000),
+            ("CPM cap, budget $250K", 250_000),
+            ("$12 eCPM target, 300k budget", 300_000),
+            ("$250K campaign; we spend 4 weeks on it", 250_000),
+        ],
+    )
+    def test_cpm_price_is_not_the_budget(self, prompt, expected):
+        assert _parse(prompt)["budget"] == expected
+
+    def test_only_a_price_is_no_budget(self):
+        assert _parse("Display at $12 CPM in Q1 2027")["budget"] is None
+
 
 class TestFlight:
     @pytest.mark.parametrize(
@@ -94,6 +113,51 @@ class TestFlight:
         brief = _parse("$5K from 2027-03-31 to 2027-02-01")
         assert brief["start_date"] == "2027-01-01"
         assert brief["assumptions"]
+
+
+class TestEndedFlight:
+    @pytest.mark.parametrize(
+        "prompt,start,end",
+        [
+            ("Plan $100K for Q1 2025", "2025-01-01", "2025-03-31"),
+            ("Run 2026-01-01 to 2026-02-01 with $50K", "2026-01-01", "2026-02-01"),
+            ("$40K in March 2026", "2026-03-01", "2026-03-31"),
+        ],
+    )
+    def test_ended_flight_keeps_its_dates(self, prompt, start, end):
+        brief = _parse(prompt)
+        assert (brief["start_date"], brief["end_date"]) == (start, end)
+
+    def test_running_flight_starts_today(self):
+        brief = _parse("Plan $100K for Q4 2026")
+        assert (brief["start_date"], brief["end_date"]) == ("2026-12-08", "2026-12-31")
+
+    @pytest.mark.parametrize(
+        "prompt", ["Plan $100K for Q1 2025", "Run 2025-01-01 to 2025-02-01 with $50K"]
+    )
+    def test_ended_flight_is_refused_without_planning(self, prompt):
+        with patch("ad_buyer.flows.deal_booking_flow.DealBookingFlow") as flow_cls:
+            result = run_campaign_plan(prompt)
+
+        flow_cls.assert_not_called()
+        assert result["status"] == "validation_failed"
+        assert "already ended" in result["errors"][0]
+        assert result["total_budget"] > 0
+
+    def test_ended_pre_extracted_flight_is_refused(self):
+        brief = {
+            "name": "Test",
+            "objectives": ["awareness"],
+            "budget": 50_000,
+            "start_date": "2025-01-01",
+            "end_date": "2025-03-31",
+            "target_audience": {"description": "general"},
+        }
+        with patch("ad_buyer.flows.deal_booking_flow.DealBookingFlow") as flow_cls:
+            result = run_campaign_plan("test", brief=brief)
+
+        flow_cls.assert_not_called()
+        assert result["status"] == "validation_failed"
 
 
 class TestRunCampaignPlanBudget:
