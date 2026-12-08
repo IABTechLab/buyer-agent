@@ -1418,9 +1418,14 @@ class DealBookingFlow(Flow[BookingState]):
 
         - ``booked``: recorded as a booked line, like any other deal.
         - ``pending``: kept; the seller's operator hasn't decided yet.
-        - ``rejected`` / ``expired`` / ``error``: dropped from the held
-          list and reported, with the store deal marked failed (``error``
-          is kept for another try, since it may be transient).
+        - ``error``: kept for another try, since it may be transient (a
+          re-submit that timed out may have been booked; the next one
+          replays that deal under the same idempotency key).
+        - ``already_booked``: kept and reported. The seller booked the
+          quote but the deal couldn't be read back; it is never recorded
+          as failed, since the seller has a live deal.
+        - ``rejected`` / ``expired``: dropped from the held list and
+          reported, with the store deal marked failed.
 
         Returns the same shape as ``approve_recommendations``, with a
         ``resubmitted`` list of per-booking outcomes.
@@ -1456,9 +1461,16 @@ class DealBookingFlow(Flow[BookingState]):
                     rec, outcome["deal"], entry.get("seller_id"), store_deal_id
                 )
                 summary["deal_id"] = line.deal_id
-            elif status in ("pending", "error"):
+            elif status in ("pending", "error", "already_booked"):
                 if outcome.get("approval_id"):
                     entry = {**entry, "approval_id": outcome["approval_id"]}
+                if status == "already_booked":
+                    self.state.errors.append(
+                        f"Seller reports quote {entry.get('quote_id')} for "
+                        f"{entry.get('product_id')} is already booked, but the deal "
+                        "couldn't be read back; it stays held. Re-submit again or "
+                        "reconcile with the seller."
+                    )
                 still_held.append(entry)
             else:
                 msg = (

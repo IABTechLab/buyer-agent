@@ -206,10 +206,10 @@ A seller with an approval gate on bookings answers with HTTP 202 instead of a de
 
 ```
 awaiting_approval -> executing_bookings -> pending_seller_approval
-pending_seller_approval -> completed | failed | pending_seller_approval   (POST /bookings/{job_id}/resubmit)
+pending_seller_approval -> resubmitting -> completed | failed | pending_seller_approval   (POST /bookings/{job_id}/resubmit)
 ```
 
-`POST /bookings/{job_id}/resubmit` re-posts each held booking exactly as it was held. Approved ones become booked lines, rejected or expired ones are reported as failures, and undecided ones stay held.
+`POST /bookings/{job_id}/resubmit` re-posts each held booking exactly as it was held. Approved ones become booked lines, rejected or expired ones are reported as failures, and undecided ones stay held, as do ones whose outcome is unknown (a timeout) or that the seller reports as already booked. While it runs the job is `resubmitting`; a second re-submit gets HTTP 409, and a crash puts the job back to `pending_seller_approval`.
 
 ### Recovery Paths
 

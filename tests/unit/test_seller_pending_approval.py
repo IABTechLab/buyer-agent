@@ -204,7 +204,7 @@ class TestResubmitPendingBooking:
     @pytest.mark.asyncio
     async def test_approved_returns_deal(self, orchestrator, clients):
         orchestrator._deals_client_factory(SELLER_URL).book_deal.return_value = _deal()
-        out = await orchestrator.resubmit_pending_booking(self.PENDING)
+        out = await orchestrator.resubmit_pending_booking(dict(self.PENDING))
         assert out["status"] == "booked"
         assert out["deal"].deal_id == "DEAL-1"
         sent = clients[SELLER_URL].book_deal.call_args.args[0]
@@ -217,27 +217,37 @@ class TestResubmitPendingBooking:
         ).book_deal.side_effect = DealBookingPendingApproval(
             quote_id="qt-held", approval_id="apr-123", message="", body=PENDING_BODY
         )
-        out = await orchestrator.resubmit_pending_booking(self.PENDING)
+        out = await orchestrator.resubmit_pending_booking(dict(self.PENDING))
         assert out == {"quote_id": "qt-held", "approval_id": "apr-123", "status": "pending"}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "code", ["booking_rejected", "proposal_rejected", "quote_already_booked"]
-    )
+    @pytest.mark.parametrize("code", ["booking_rejected", "proposal_rejected"])
     async def test_terminal_rejections(self, orchestrator, clients, code):
         orchestrator._deals_client_factory(SELLER_URL).book_deal.side_effect = DealsClientError(
             "rejected", status_code=409, error_code=code
         )
-        out = await orchestrator.resubmit_pending_booking(self.PENDING)
+        out = await orchestrator.resubmit_pending_booking(dict(self.PENDING))
         assert out["status"] == "rejected"
         assert out["error_code"] == code
+
+    @pytest.mark.asyncio
+    async def test_quote_already_booked_is_replayed_not_rejected(self, orchestrator, clients):
+        book = orchestrator._deals_client_factory(SELLER_URL).book_deal
+        book.side_effect = [
+            DealsClientError("booked", status_code=409, error_code="quote_already_booked"),
+            _deal(),
+        ]
+        out = await orchestrator.resubmit_pending_booking(dict(self.PENDING))
+        assert out["status"] == "booked"
+        keys = [c.kwargs["idempotency_key"] for c in book.call_args_list]
+        assert len(keys) == 2 and keys[0] == keys[1]
 
     @pytest.mark.asyncio
     async def test_expired_quote(self, orchestrator, clients):
         orchestrator._deals_client_factory(SELLER_URL).book_deal.side_effect = DealsClientError(
             "gone", status_code=410, error_code="quote_expired"
         )
-        out = await orchestrator.resubmit_pending_booking(self.PENDING)
+        out = await orchestrator.resubmit_pending_booking(dict(self.PENDING))
         assert out["status"] == "expired"
 
     @pytest.mark.asyncio
@@ -245,7 +255,7 @@ class TestResubmitPendingBooking:
         orchestrator._deals_client_factory(SELLER_URL).book_deal.side_effect = DealsClientError(
             "boom", status_code=500, error_code="internal"
         )
-        out = await orchestrator.resubmit_pending_booking(self.PENDING)
+        out = await orchestrator.resubmit_pending_booking(dict(self.PENDING))
         assert out["status"] == "error"
         assert out["error_code"] == "internal"
 
@@ -447,6 +457,13 @@ class TestResubmitEndpoint:
         assert r.json()["status"] == "failed"
         assert api_module.jobs["job-held"]["status"] == "failed"
         assert api_module.jobs["job-held"]["seller_pending_approvals"] == []
+
+    def test_resubmit_in_progress_is_409(self, api):
+        api_module, client, headers, added = api
+        self._job(api_module, added, "job-busy", held=[{"quote_id": "q"}], flow=object())
+        api_module.jobs["job-busy"]["status"] = "resubmitting"
+        r = client.post("/bookings/job-busy/resubmit", headers=headers)
+        assert r.status_code == 409
 
     def test_job_with_nothing_held_is_400(self, api):
         api_module, client, headers, added = api

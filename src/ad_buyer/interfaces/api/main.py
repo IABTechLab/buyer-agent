@@ -418,27 +418,19 @@ async def resubmit_held_bookings(
     in ``seller_pending_approvals``). Each one is re-posted exactly as it
     was held, audience plan included. Approved bookings become booked lines;
     rejected or expired ones are dropped and reported; undecided ones stay
-    held. The job status is updated as for ``approve``.
+    held. The job status is updated as for ``approve``. While a re-submit
+    runs the job is ``resubmitting``, and another re-submit gets 409.
     """
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[job_id]
-    if not job.get("seller_pending_approvals"):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Job has no bookings held for seller approval. Current status: {job['status']}"
-            ),
-        )
-
-    # Flow must still be resident: it holds the recommendations and the
-    # orchestrator that re-books through the seller.
-    if not job.get("_flow"):
-        raise HTTPException(
-            status_code=500,
-            detail="Flow state not available. Job may have expired.",
-        )
+    # Claim before any await, so a double click or a client retry can't
+    # re-submit the same held bookings twice at once. The flow must still
+    # be resident: it holds the recommendations and the orchestrator.
+    refused = booking_service.begin_resubmit(job)
+    if refused:
+        raise HTTPException(status_code=refused[0], detail=refused[1])
 
     return await booking_service.resubmit(job_id, job, persist=_persist_job)
 

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -108,6 +109,10 @@ _AUDIENCE_PLAN_UNSUPPORTED_CODE = "audience_plan_unsupported"
 _TERMINAL_BOOKING_REJECTIONS = frozenset(
     {"booking_rejected", "proposal_rejected", "quote_already_booked"}
 )
+# Final rejections of a re-submitted held booking. ``quote_already_booked``
+# is not one: on a re-submit it means an earlier re-submit of this same
+# booking was booked (e.g. it timed out after the seller booked it).
+_TERMINAL_RESUBMIT_REJECTIONS = frozenset({"booking_rejected", "proposal_rejected"})
 
 
 class _SellerIncompatibleForCampaign(Exception):
@@ -1952,14 +1957,25 @@ class MultiSellerOrchestrator:
         Call this after the seller's operator has had time to decide (on a
         schedule or a trigger; this method does not wait). It re-posts the
         request the seller is holding (``booking_request``: the same
-        ``quote_id`` and the same audience plan, original or degraded) with
-        a fresh idempotency key, because the seller's approval covers those
-        terms, and classifies the seller's answer:
+        ``quote_id`` and the same audience plan, original or degraded),
+        because the seller's approval covers those terms.
+
+        Every re-submit of one held booking carries the same idempotency
+        key (``resubmit_idempotency_key``, set on the entry the first time).
+        The seller doesn't record a held (202) answer under the key, so an
+        undecided booking is re-evaluated each time; once one re-submit is
+        booked, a repeat (after a timeout, or a concurrent request) replays
+        that deal instead of booking again or failing with
+        ``quote_already_booked``. The seller's answer is classified:
 
         - ``booked``: the deal was issued (``deal`` holds the DealResponse).
         - ``pending``: still awaiting the operator; try again later.
-        - ``rejected``: 409 ``booking_rejected``, ``proposal_rejected`` or
-          ``quote_already_booked``. Stop retrying.
+        - ``already_booked``: 409 ``quote_already_booked`` that a replay
+          under the key didn't resolve: the quote was booked, but this
+          buyer can't see the deal yet. Keep it held and reconcile; never
+          treat it as a rejection.
+        - ``rejected``: 409 ``booking_rejected`` or ``proposal_rejected``.
+          Stop retrying.
         - ``expired``: 410 ``quote_expired``. Stop retrying; re-quote.
         - ``error``: any other failure (``error`` holds the message).
 
@@ -1982,14 +1998,26 @@ class MultiSellerOrchestrator:
             if held_request
             else DealBookingRequest(quote_id=quote_id)
         )
+        # One key for every re-submit of this held booking (stored on the
+        # entry, so it survives across calls).
+        key = pending.setdefault("resubmit_idempotency_key", uuid.uuid4().hex)
         try:
-            deal = await client.book_deal(request)
+            try:
+                deal = await client.book_deal(request, idempotency_key=key)
+            except DealsClientError as exc:
+                if not (exc.status_code == 409 and exc.error_code == "quote_already_booked"):
+                    raise
+                # Booked by a concurrent re-submit that hadn't recorded its
+                # key yet: one replay under the same key returns that deal.
+                deal = await client.book_deal(request, idempotency_key=key)
         except DealBookingPendingApproval as still_pending:
             outcome["status"] = "pending"
             outcome["approval_id"] = still_pending.approval_id or outcome["approval_id"]
             return outcome
         except DealsClientError as exc:
-            if exc.status_code == 409 and exc.error_code in _TERMINAL_BOOKING_REJECTIONS:
+            if exc.status_code == 409 and exc.error_code == "quote_already_booked":
+                outcome.update(status="already_booked", error_code=exc.error_code)
+            elif exc.status_code == 409 and exc.error_code in _TERMINAL_RESUBMIT_REJECTIONS:
                 outcome.update(status="rejected", error_code=exc.error_code)
             elif exc.status_code == 410 and exc.error_code == "quote_expired":
                 outcome.update(status="expired", error_code=exc.error_code)

@@ -256,7 +256,9 @@ class DealsClient:
         wire_response = WireQuoteResponse.model_validate(response.json())
         return from_wire_quote_response(wire_response)
 
-    async def book_deal(self, booking_request: DealBookingRequest) -> DealResponse:
+    async def book_deal(
+        self, booking_request: DealBookingRequest, *, idempotency_key: str | None = None
+    ) -> DealResponse:
         """Book a deal from an existing quote.
 
         POST /api/v1/deals
@@ -279,6 +281,10 @@ class DealsClient:
 
         Args:
             booking_request: Deal booking parameters including the quote_id.
+            idempotency_key: Key to send with the booking. Reusing a key
+                with the same body makes the seller replay the deal it
+                booked under that key instead of booking again; when None,
+                a fresh key is minted for this request.
 
         Returns:
             DealResponse with the seller-issued Deal ID.
@@ -292,7 +298,9 @@ class DealsClient:
         # envelope (money-mutating commit: carries a required idempotency_key,
         # FD-12). The audience-plan header/logging logic below still reads the
         # internal booking_request so the wire-format carriers are unchanged.
-        wire_request = to_wire_deal_booking_request(booking_request)
+        wire_request = to_wire_deal_booking_request(
+            booking_request, idempotency_key=idempotency_key
+        )
         body = wire_request.model_dump(mode="json", exclude_none=True)
 
         # Build per-request headers when the booking carries an audience plan.

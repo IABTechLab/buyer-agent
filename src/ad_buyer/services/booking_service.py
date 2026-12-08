@@ -256,6 +256,28 @@ async def approve_all(
     return result
 
 
+RESUBMITTING = "resubmitting"
+
+
+def begin_resubmit(job: dict[str, Any]) -> tuple[int, str] | None:
+    """Claim ``job`` for a re-submit, or say why it can't be: ``(http_status, detail)``.
+
+    Call it and set the status without awaiting in between, so two
+    requests on one event loop can't both claim the job.
+    """
+    if job.get("status") == RESUBMITTING:
+        return 409, "A re-submit of this job's held bookings is already in progress."
+    if not job.get("seller_pending_approvals"):
+        return 400, (
+            f"Job has no bookings held for seller approval. Current status: {job['status']}"
+        )
+    if not job.get("_flow"):
+        return 500, "Flow state not available. Job may have expired."
+    job["_status_before_resubmit"] = job["status"]
+    job["status"] = RESUBMITTING
+    return None
+
+
 async def resubmit(
     job_id: str,
     job: dict[str, Any],
@@ -263,12 +285,20 @@ async def resubmit(
 ) -> dict[str, Any]:
     """Re-submit the bookings a seller is holding for approval.
 
-    Runs ``DealBookingFlow.resubmit_seller_approvals`` (sync, it books
-    through the orchestrator) off the event loop, then updates the job the
-    same way the approve endpoints do.
+    The job must have been claimed with ``begin_resubmit``. Runs
+    ``DealBookingFlow.resubmit_seller_approvals`` (sync, it books through
+    the orchestrator) off the event loop, then updates the job the same
+    way the approve endpoints do. If the re-submit raises, the job goes
+    back to the status it had, so it can be re-submitted again.
     """
     flow = job["_flow"]
-    result = await asyncio.to_thread(flow.resubmit_seller_approvals)
+    try:
+        result = await asyncio.to_thread(flow.resubmit_seller_approvals)
+    except Exception:
+        job["status"] = job.pop("_status_before_resubmit", "pending_seller_approval")
+        persist(job_id, job)
+        raise
+    job.pop("_status_before_resubmit", None)
     _merge_flow_errors(job, flow)
 
     job["status"] = _job_status_from_result(result)

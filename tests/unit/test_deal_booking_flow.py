@@ -1297,6 +1297,38 @@ class TestApprovalAndBooking:
         assert {r["status"] for r in result["resubmitted"]} == {"booked", "rejected", "pending"}
         assert all("deal" not in r for r in result["resubmitted"])
 
+    @pytest.mark.parametrize(
+        ("outcome", "error_code"),
+        [("error", "timeout"), ("already_booked", "quote_already_booked")],
+    )
+    def test_resubmit_unknown_or_already_booked_stays_held_never_failed(
+        self, flow, mock_orchestrator, outcome, error_code
+    ):
+        """A transport error or ``quote_already_booked`` may mean the seller booked it."""
+        self._hold_everything(flow, mock_orchestrator)
+        for i, rec in enumerate(flow.state.pending_approvals):
+            rec._store_deal_id = i + 1
+        flow._persist_deal_status = MagicMock()
+
+        async def _resubmit(entry):
+            return {
+                "quote_id": entry["quote_id"],
+                "approval_id": entry["approval_id"],
+                "status": outcome,
+                "error_code": error_code,
+            }
+
+        mock_orchestrator.resubmit_pending_booking.side_effect = _resubmit
+        result = flow.resubmit_seller_approvals()
+
+        assert result["status"] == "pending_seller_approval"
+        assert result["failed"] == []
+        assert len(flow.state.seller_pending_approvals) == 3
+        assert all(c.args[1] != "failed" for c in flow._persist_deal_status.call_args_list)
+        assert not any("rejected" in e for e in flow.state.errors)
+        if outcome == "already_booked":
+            assert any("already booked" in e for e in flow.state.errors)
+
     def test_resubmit_all_undecided_stays_pending(self, flow, mock_orchestrator):
         self._hold_everything(flow, mock_orchestrator)
 
