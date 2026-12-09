@@ -360,10 +360,8 @@ class TestStage35ReachableEndToEnd:
         flow, result, clients, bus, negotiation_client = self._run_flow()
 
         # The RFQ carried the brief TARGET (below floor) -> quote at list.
-        # PG asks for the seller's own price first, then sends the target
-        # because it is lower (#164), so the target is in the second request.
-        sent = [q.target_cpm for c in clients for q in c.quote_requests]
-        assert sent[:2] == [None, TARGET]
+        first_quote = [q for c in clients for q in c.quote_requests][0]
+        assert first_quote.target_cpm == TARGET
 
         # Stage 3.5 actually fired: proposal opened at the target.
         assert len(negotiation_client.proposals) == 1

@@ -6,10 +6,12 @@ target, so on main a $15 ceiling booked at $15.00 a product the seller
 prices at $6.80.
 
 PD/PA: a quote at the target is re-quoted without it and the cheaper kept.
-PG asks for the seller's own price first and sends the target only when it
-is lower: a PG quote reserves capacity (seller-agent#159), so the PD order
-(target, then re-quote) held the volume twice, and the re-quote could be
-refused for capacity, keeping the buyer's higher target (review of #164).
+PG sends exactly one quote: a PG quote reserves capacity (seller-agent#159),
+so any second quote for the same volume holds it twice and can be refused
+for capacity. The seller's catalog list price decides whether that quote
+carries the target: at or above list it can't lower the price, so it isn't
+sent; below list (or with no list price) it is sent, as on main (review of
+#164).
 """
 
 from unittest.mock import AsyncMock
@@ -19,6 +21,7 @@ import pytest
 from ad_buyer.booking.quote_normalizer import QuoteNormalizer
 from ad_buyer.clients.deals_client import DealsClientError
 from ad_buyer.models.deals import PricingInfo, ProductInfo, QuoteResponse, TermsInfo
+from ad_buyer.models.opendirect import Product, RateType
 from ad_buyer.orchestration.multi_seller import DealParams, MultiSellerOrchestrator
 from ad_buyer.registry.models import AgentCard, TrustLevel
 
@@ -52,7 +55,9 @@ def orchestrator(client):
     )
 
 
-async def _quote_once(orchestrator, target_cpm, deal_type="PD", impressions=500_000):
+async def _quote_once(
+    orchestrator, target_cpm, deal_type="PD", impressions=500_000, product_name=None
+):
     seller = AgentCard(
         agent_id="s1", name="Seller", url=SELLER_URL, trust_level=TrustLevel.VERIFIED
     )
@@ -64,6 +69,7 @@ async def _quote_once(orchestrator, target_cpm, deal_type="PD", impressions=500_
         flight_end="2027-01-31",
         target_cpm=target_cpm,
         media_type="digital",
+        product_name=product_name,
     )
     [result] = await orchestrator.request_quotes_parallel([seller], params)
     return result
@@ -131,7 +137,34 @@ class TestTargetOverpayGuard:
         assert result.quote.quote_id == "qt-own"
 
 
-class TestPgOwnPriceFirst:
+def _catalog_product(list_price: float) -> Product:
+    return Product(
+        id="prod-1",
+        publisherid="pub-1",
+        name="Premium Display",
+        baseprice=list_price,
+        ratetype=RateType.CPM,
+    )
+
+
+def _with_catalog(seller, list_price):
+    """An orchestrator whose catalog lists prod-1 at ``list_price`` (None: no catalog)."""
+
+    def catalog_factory(url, **kw):
+        client = AsyncMock()
+        client.list_products = AsyncMock(return_value=[_catalog_product(list_price)])
+        return client
+
+    return MultiSellerOrchestrator(
+        registry_client=AsyncMock(),
+        deals_client_factory=lambda url, **kw: seller,
+        event_bus=AsyncMock(),
+        quote_normalizer=QuoteNormalizer(),
+        catalog_client_factory=catalog_factory if list_price is not None else None,
+    )
+
+
+class TestPdPaUnchanged:
     @pytest.mark.asyncio
     async def test_pa_still_uses_the_guard(self, orchestrator, client):
         client.request_quote.side_effect = [_quote("qt-target", 15.0), _quote("qt-own", 6.8)]
@@ -141,58 +174,28 @@ class TestPgOwnPriceFirst:
         assert result.quote.quote_id == "qt-own"
         assert _sent_targets(client) == [15.0, None]
 
-    @pytest.mark.asyncio
-    async def test_pg_target_above_own_price_is_never_sent(self, orchestrator, client):
-        client.request_quote.return_value = _quote("qt-own", 13.5)
-
-        result = await _quote_once(orchestrator, target_cpm=15.0, deal_type="PG")
-
-        assert result.quote.quote_id == "qt-own"
-        assert _sent_targets(client) == [None]  # one quote, one reservation
-
-    @pytest.mark.asyncio
-    async def test_pg_target_below_own_price_still_lowers_it(self, orchestrator, client):
-        client.request_quote.side_effect = [_quote("qt-own", 35.0), _quote("qt-target", 32.0)]
-
-        result = await _quote_once(orchestrator, target_cpm=32.0, deal_type="PG")
-
-        assert result.quote.quote_id == "qt-target"
-        assert _sent_targets(client) == [None, 32.0]
-
-    @pytest.mark.asyncio
-    async def test_pg_target_the_seller_ignores_keeps_own_price(self, orchestrator, client):
-        # Below the seller's floor: the seller answers with its own price.
-        client.request_quote.side_effect = [_quote("qt-own", 13.5), _quote("qt-target", 13.5)]
-
-        result = await _quote_once(orchestrator, target_cpm=6.0, deal_type="PG")
-
-        assert result.quote.quote_id == "qt-own"
-
-    @pytest.mark.asyncio
-    async def test_pg_without_target_is_one_quote(self, orchestrator, client):
-        client.request_quote.return_value = _quote("qt-own", 13.5)
-
-        await _quote_once(orchestrator, target_cpm=None, deal_type="PG")
-
-        assert _sent_targets(client) == [None]
-
 
 class _CapacitySeller:
-    """Seller #159: each PG quote reserves its volume; capacity 3M.
+    """Seller #159, Premium Display: 5M cap, 2.5M per buyer, $13.50 tier price.
 
-    Prices like seller-agent: an acceptable target (>= $10 floor) becomes the
-    price, otherwise the $13.50 tier price.
+    Each PG quote reserves its volume. Prices like seller-agent: an
+    acceptable target (>= $10 floor) becomes the price, else $13.50.
     """
 
-    def __init__(self):
+    def __init__(self, cap=5_000_000, buyer_share=0.5):
+        self.cap, self.buyer_cap = cap, int(cap * buyer_share)
         self.held: list[int] = []
+        self.targets: list = []
 
     async def request_quote(self, request):
-        if sum(self.held) + request.impressions > 3_000_000:
+        self.targets.append(request.target_cpm)
+        if self.held and sum(self.held) + request.impressions > self.buyer_cap:
             raise DealsClientError(
-                "Only 1,000,000 guaranteed impressions are currently available",
-                status_code=409,
-                error_code="insufficient_avails",
+                "buyer hold limit", status_code=409, error_code="pg_hold_limit_exceeded"
+            )
+        if sum(self.held) + request.impressions > self.cap:
+            raise DealsClientError(
+                "not enough capacity", status_code=409, error_code="insufficient_avails"
             )
         self.held.append(request.impressions)
         target = request.target_cpm
@@ -200,41 +203,55 @@ class _CapacitySeller:
         return _quote(f"qt-{len(self.held)}", price)
 
 
-def _orchestrator_for(seller):
-    return MultiSellerOrchestrator(
-        registry_client=AsyncMock(),
-        deals_client_factory=lambda url, **kw: seller,
-        event_bus=AsyncMock(),
-        quote_normalizer=QuoteNormalizer(),
+class TestPgSendsOneQuote:
+    """List price $15 (catalog base_price), buyer tier price $13.50, floor $10."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("imps", "target", "price", "sent"),
+        [
+            (2_000_000, 15.0, 13.5, None),  # review 1: was $15.00
+            (1_000_000, 15.0, 13.5, None),  # review 1: was two reservations
+            (1_000_000, 20.0, 13.5, None),  # far above list
+            (1_000_000, 11.0, 11.0, 11.0),  # below list: the target lowers the price
+            (1_500_000, 11.0, 11.0, 11.0),  # review 2: was $13.50 (409 on the 2nd quote)
+            (1_000_000, 6.0, 13.5, 6.0),  # below the floor: the seller ignores it
+            (1_000_000, None, 13.5, None),
+        ],
     )
-
-
-class TestPgCapacity:
-    @pytest.mark.asyncio
-    async def test_target_above_price_holds_one_reservation_at_the_sellers_price(self):
-        """The review's live case: 2M PG, $15 target, $13.50 seller price.
-
-        Before: the $15 quote reserved 2M, the untargeted re-quote was refused
-        409 insufficient_avails, and the buyer kept $15.00.
-        """
+    async def test_one_quote_one_reservation(self, imps, target, price, sent):
         seller = _CapacitySeller()
 
         result = await _quote_once(
-            _orchestrator_for(seller), target_cpm=15.0, deal_type="PG", impressions=2_000_000
+            _with_catalog(seller, 15.0), target_cpm=target, deal_type="PG", impressions=imps
         )
 
         assert result.error is None
-        assert result.quote.pricing.final_cpm == 13.5
-        assert seller.held == [2_000_000]  # one reservation, nothing stray
+        assert result.quote.pricing.final_cpm == price
+        assert seller.targets == [sent]
+        assert seller.held == [imps]
 
     @pytest.mark.asyncio
-    async def test_targeted_quote_refused_for_capacity_keeps_the_sellers_price(self):
+    async def test_target_exactly_at_list_is_not_sent(self):
+        seller = _CapacitySeller()
+
+        await _quote_once(_with_catalog(seller, 15.0), target_cpm=15.000000000001, deal_type="PG")
+
+        assert seller.targets == [None]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("list_price", [None, 0.0])
+    async def test_no_list_price_sends_the_target_once_as_main_does(self, list_price):
+        # No catalog entry (product resolution off) or an unpriced product.
         seller = _CapacitySeller()
 
         result = await _quote_once(
-            _orchestrator_for(seller), target_cpm=11.0, deal_type="PG", impressions=2_000_000
+            _with_catalog(seller, list_price),
+            target_cpm=11.0,
+            deal_type="PG",
+            impressions=1_500_000,
         )
 
-        assert result.error is None
-        assert result.quote.pricing.final_cpm == 13.5  # never above the seller's price
-        assert seller.held == [2_000_000]
+        assert result.quote.pricing.final_cpm == 11.0
+        assert seller.targets == [11.0]
+        assert seller.held == [1_500_000]
