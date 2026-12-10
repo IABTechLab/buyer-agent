@@ -155,6 +155,13 @@ class Settings(BaseSettings):
     # 720 s = the measured flow plus ~11% headroom, finite by design.
     # Override via NEGOTIATION_TIMEOUT_SECONDS.
     negotiation_timeout_seconds: float = 720.0
+    # Legacy post-agreement booking: re-quote at the agreed price and book
+    # the fresh quote instead of booking the original quote id. Only for
+    # sellers that do not honor an accepted negotiation at booking
+    # (seller-agent releases before 14a69aa / seller #96). Default OFF; set
+    # NEGOTIATION_REQUOTE_AFTER_AGREEMENT=true to restore it. Cannot work
+    # against a seller that ignores target_cpm (seller #91).
+    negotiation_requote_after_agreement: bool = False
 
     # Cross-seller product resolution. Research reads one
     # catalog, but discovery may return OTHER sellers whose catalogs use

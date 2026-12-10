@@ -13,12 +13,19 @@ seller's negotiation surface before discarding the quote:
 - evaluate the seller's counters, accept the FIRST offer <= ceiling,
 - walk after a bounded number of rounds or when the seller's best price
   stays above the ceiling,
-- on agreement, re-quote at the agreed price (``target_cpm``) and book
-  the fresh quote -- never the original above-ceiling one.
+- on agreement, book the ORIGINAL quote: the seller honors the accepted
+  negotiation at booking and strikes the agreed price (seller-agent
+  ``deal_service.book_deal``). Locally the quote is re-priced to the
+  agreed CPM so ranking and budget see the price that will be struck.
+  No second quote request is made.
+- legacy mode (``NegotiationConfig.requote_after_agreement``): re-quote
+  at the agreed price (``target_cpm``) and book the fresh quote, refusing
+  to book unless it equals the agreed price. For sellers that do not
+  honor accepted negotiations at booking.
 
 Money invariants under test: the buyer never offers above its ceiling,
 never accepts above its ceiling, and never books above its ceiling --
-even if the post-negotiation re-quote comes back high.
+in legacy mode, even if the post-negotiation re-quote comes back high.
 
 Historic example from run #11 (AVAILS_GAP_STORY 7.4): Premium Display
 base $15 vs a $12 ceiling with floor $10 -- bookable, but the buyer
@@ -236,6 +243,14 @@ class TestNegotiationConfig:
         assert cfg.enabled is True
         assert cfg.band == 1.25
         assert cfg.max_rounds == 3
+        assert cfg.requote_after_agreement is False
+
+    def test_from_settings_threads_requote_mode(self):
+        from ad_buyer.config.settings import Settings
+
+        legacy = NegotiationConfig.from_settings(Settings(negotiation_requote_after_agreement=True))
+        assert legacy.requote_after_agreement is True
+        assert NegotiationConfig.from_settings(Settings()).requote_after_agreement is False
 
 
 # ---------------------------------------------------------------------------
@@ -255,15 +270,12 @@ class TestNegotiateThenBook:
         """$15 quote vs $12 ceiling: seller concedes to $11.50; buyer books it.
 
         Round 1 is the proposal counter ($13, above ceiling); round 2 the
-        seller counters $11.50 <= ceiling; the buyer accepts, re-quotes at
-        the agreed price, and books the FRESH quote.
+        seller counters $11.50 <= ceiling; the buyer accepts and books the
+        ORIGINAL quote, which the seller strikes at the agreed price.
         """
         client = mock_deals_client_factory(SELLER_URL)
-        client.request_quote.side_effect = [
-            _quote(quote_id="q-high", final_cpm=15.0),
-            _quote(quote_id="q-neg", final_cpm=11.5),
-        ]
-        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.5)
+        client.request_quote.return_value = _quote(quote_id="q-high", final_cpm=15.0)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=11.5)
         mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
 
         orch = _orchestrator(
@@ -284,13 +296,10 @@ class TestNegotiateThenBook:
         assert deal.pricing.final_cpm == 11.5
         assert deal.pricing.final_cpm <= CEILING
 
-        # The booking used the fresh (negotiated) quote, not the original.
+        # The booking used the ORIGINAL quote id; no second quote was requested.
         booking_request = client.book_deal.call_args.args[0]
-        assert booking_request.quote_id == "q-neg"
-
-        # The re-quote carried the agreed price as target_cpm.
-        requote = client.request_quote.call_args_list[1].args[0]
-        assert requote.target_cpm == 11.5
+        assert booking_request.quote_id == "q-high"
+        assert client.request_quote.await_count == 1
 
         # The negotiation opened at the buyer's target.
         proposal_kwargs = mock_negotiation_client.submit_proposal.call_args.kwargs
@@ -319,11 +328,8 @@ class TestNegotiateThenBook:
         cannot continue a fresh negotiation -- see contract gap notes).
         """
         client = mock_deals_client_factory(SELLER_URL)
-        client.request_quote.side_effect = [
-            _quote(quote_id="q-high", final_cpm=15.0),
-            _quote(quote_id="q-neg", final_cpm=11.0),
-        ]
-        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.0)
+        client.request_quote.return_value = _quote(quote_id="q-high", final_cpm=15.0)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=11.0)
         mock_negotiation_client.submit_proposal.return_value = _proposal_response(
             proposed_price=11.0
         )
@@ -343,8 +349,81 @@ class TestNegotiateThenBook:
 
         assert len(result.selection.booked_deals) == 1
         assert result.selection.booked_deals[0].pricing.final_cpm == 11.0
+        assert client.book_deal.call_args.args[0].quote_id == "q-high"
         # No message-surface rounds were needed.
         mock_negotiation_client.counter_offer.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_rate_card_seller_books_the_original_quote_at_the_agreed_price(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """A seller that prices from its rate card and ignores ``target_cpm``.
+
+        Seller-agent #91 makes every quote come back at the tier price no
+        matter what target the buyer sends, so a re-quote at the agreed price
+        can never equal it. The seller honors the accepted negotiation when
+        the ORIGINAL quote is booked, so the buyer books that quote id and
+        does not ask for a second quote.
+        """
+        client = mock_deals_client_factory(SELLER_URL)
+        quote_targets: list[float | None] = []
+
+        async def rate_card_quote(request):
+            # Tier price regardless of target_cpm.
+            quote_targets.append(request.target_cpm)
+            return _quote(quote_id="q-high", final_cpm=15.0)
+
+        async def book_at_agreed_price(request):
+            # Mirrors seller deal_service.book_deal: the agreed price is struck
+            # only on the quote the negotiation was about.
+            assert request.quote_id == "q-high", f"booked {request.quote_id}, not q-high"
+            return _deal(quote_id="q-high", final_cpm=11.5)
+
+        client.request_quote.side_effect = rate_card_quote
+        client.book_deal.side_effect = book_at_agreed_price
+        mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
+
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+        result = await orch.orchestrate(
+            inventory_requirements=_requirements(),
+            deal_params=_deal_params(),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        assert len(result.selection.booked_deals) == 1
+        deal = result.selection.booked_deals[0]
+        assert deal.quote_id == "q-high"
+        assert deal.pricing.final_cpm == 11.5
+        assert client.book_deal.call_args.args[0].quote_id == "q-high"
+
+        # Exactly one quote request (the RFQ at the buyer's target); no re-quote.
+        assert client.request_quote.await_count == 1
+        assert quote_targets == [TARGET]
+
+        # Ranking, the ceiling filter and budget accounting saw the agreed
+        # price, and the pool carries one entry for the quote, re-priced.
+        ranked = {nq.quote_id: nq for nq in result.ranked_quotes}
+        assert ranked["q-high"].raw_cpm == 11.5
+        assert ranked["q-high"].effective_cpm <= CEILING
+        pool = [qr for qr in result.quote_results if qr.quote and qr.quote.quote_id == "q-high"]
+        assert len(pool) == 1
+        assert pool[0].quote.pricing.final_cpm == 11.5
+
+        record = result.negotiations[0]
+        assert record["outcome"] == "accepted"
+        assert record["agreed_cpm"] == 11.5
+        assert record["quote_cpm"] == 15.0
+        assert record["requoted_quote_id"] is None
 
     @pytest.mark.asyncio
     async def test_negotiation_events_emitted(
@@ -356,11 +435,8 @@ class TestNegotiateThenBook:
     ):
         """Negotiation emits started/round/concluded in the event-bus idiom."""
         client = mock_deals_client_factory(SELLER_URL)
-        client.request_quote.side_effect = [
-            _quote(quote_id="q-high", final_cpm=15.0),
-            _quote(quote_id="q-neg", final_cpm=11.5),
-        ]
-        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.5)
+        client.request_quote.return_value = _quote(quote_id="q-high", final_cpm=15.0)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=11.5)
         mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
 
         orch = _orchestrator(
@@ -718,7 +794,7 @@ class TestMoneyInvariants:
         mock_event_bus,
         mock_negotiation_client,
     ):
-        """Agreement at $11.50 but the re-quote returns $13: refuse to book."""
+        """Legacy re-quote mode: agreed $11.50, re-quote returns $13: refuse."""
         client = mock_deals_client_factory(SELLER_URL)
         client.request_quote.side_effect = [
             _quote(quote_id="q-high", final_cpm=15.0),
@@ -731,6 +807,7 @@ class TestMoneyInvariants:
             mock_deals_client_factory,
             mock_event_bus,
             mock_negotiation_client,
+            config=NegotiationConfig(requote_after_agreement=True),
         )
         result = await orch.orchestrate(
             inventory_requirements=_requirements(),
@@ -775,3 +852,54 @@ class TestMoneyInvariants:
 
         assert result.selection.booked_deals == []
         client.book_deal.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Legacy re-quote mode (sellers that do not honor accepted negotiations)
+# ---------------------------------------------------------------------------
+
+
+class TestLegacyRequoteMode:
+    @pytest.mark.asyncio
+    async def test_requotes_at_the_agreed_price_and_books_the_fresh_quote(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """``requote_after_agreement=True``: re-quote at $11.50, book the FRESH quote."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.request_quote.side_effect = [
+            _quote(quote_id="q-high", final_cpm=15.0),
+            _quote(quote_id="q-neg", final_cpm=11.5),
+        ]
+        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.5)
+        mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
+
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+            config=NegotiationConfig(requote_after_agreement=True),
+        )
+        result = await orch.orchestrate(
+            inventory_requirements=_requirements(),
+            deal_params=_deal_params(),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        assert len(result.selection.booked_deals) == 1
+        assert result.selection.booked_deals[0].pricing.final_cpm == 11.5
+
+        # The booking used the fresh (negotiated) quote, not the original.
+        assert client.book_deal.call_args.args[0].quote_id == "q-neg"
+
+        # The re-quote carried the agreed price as target_cpm.
+        requote = client.request_quote.call_args_list[1].args[0]
+        assert requote.target_cpm == 11.5
+
+        assert result.negotiations[0]["outcome"] == "accepted"
+        assert result.negotiations[0]["requoted_quote_id"] == "q-neg"
