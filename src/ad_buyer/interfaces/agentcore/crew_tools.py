@@ -20,6 +20,7 @@ the community-maintained agent/crew code.
 import calendar
 import json
 import logging
+import math
 import os
 import re
 from datetime import date
@@ -34,16 +35,36 @@ _NUMBER = r"\d{1,3}(?:[ .,]\d{3})+(?:[.,]\d+)?(?!\d)|\d+(?:[.,]\d+)?"
 _MULTIPLIERS = {
     "k": 1_000,
     "thousand": 1_000,
+    "thousands": 1_000,
+    "thou": 1_000,
+    "grand": 1_000,
+    "lakh": 100_000,
+    "lakhs": 100_000,
     "m": 1_000_000,
     "mm": 1_000_000,
+    "mn": 1_000_000,
+    "mil": 1_000_000,
+    "mio": 1_000_000,
     "million": 1_000_000,
+    "millions": 1_000_000,
+    "crore": 10_000_000,
+    "crores": 10_000_000,
+    "b": 1_000_000_000,
     "bn": 1_000_000_000,
     "billion": 1_000_000_000,
+    "billions": 1_000_000_000,
 }
 _AMOUNT_RE = re.compile(
-    r"(?<![\w.,])(" + _NUMBER + r")(?:\s*(k|mm|m|bn|million|thousand|billion)\b)?",
+    r"(?<![\w.,])("
+    + _NUMBER
+    + r")(?:\s*("
+    + "|".join(sorted(_MULTIPLIERS, key=len, reverse=True))
+    + r")\b)?",
     re.IGNORECASE,
 )
+# Below this a stated budget is almost certainly a misread amount ("$2.5
+# mil" in a form the parser doesn't know), so the buyer is asked.
+_MIN_BUDGET = 1_000
 # Every active ISO 4217 currency code. USD is never assumed when one of the
 # others is next to the amount or written elsewhere in the brief.
 _ISO_4217 = frozenset(
@@ -77,6 +98,9 @@ _CURRENCY_CODES = (
     + "|".join(sorted(_CODE_WORDS))
     + "))"
 )
+# Code-words that aren't English or ad-tech terms may also be lowercase when
+# they follow an amount directly ("50,000 php", "50k cny").
+_LOWERCASE_AFTER_CODES = "php|cny|btn|cve|sdg|tmt"
 _CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₹": "INR"}
 # Currencies a symbol can stand for. "$" alone means USD, but an ISO code
 # next to it ("$50,000 CAD", "CAD $50,000") or a prefix ("C$50,000") says
@@ -105,9 +129,125 @@ _DOLLAR_PREFIXES = {
     "R": "BRL",
 }
 # Short words that can sit right before a "$" with no space ("total of$50k").
-_NOT_A_PREFIX = frozenset({"an", "at", "by", "for", "in", "is", "of", "on", "or", "to"})
-_DOLLAR_PREFIX = r"(?<![A-Za-z])[A-Za-z]{1,3}(?=\$)"
-_CURRENCY_WORDS = {"dollar": "USD", "dollars": "USD", "euro": "EUR", "euros": "EUR"}
+_NOT_A_PREFIX = frozenset(
+    {"an", "and", "at", "avg", "by", "for", "in", "is", "max", "min", "net", "of", "on", "or"}
+    | {"per", "the", "to", "up", "via"}
+)
+_DOLLAR_PREFIX = r"(?<![A-Za-z0-9])[A-Za-z]{1,3}(?=\$)"
+# Currency names. Any of these next to an amount ("50,000 pounds") makes it
+# that currency; the unambiguous ones anywhere in the brief ("paid in
+# rupees") mean a bare "$" can't be taken as USD.
+_CURRENCY_NAMES = {
+    "dollar": "USD",
+    "dollars": "USD",
+    "euro": "EUR",
+    "euros": "EUR",
+    "pound": "GBP",
+    "pounds": "GBP",
+    "sterling": "GBP",
+    "quid": "GBP",
+    "yen": "JPY",
+    "yuan": "CNY",
+    "renminbi": "CNY",
+    "rmb": "CNY",
+    "rupee": "INR",
+    "rupees": "INR",
+    "peso": "MXN",
+    "pesos": "MXN",
+    "franc": "CHF",
+    "francs": "CHF",
+    "krona": "SEK",
+    "kronor": "SEK",
+    "krone": "NOK",
+    "kroner": "NOK",
+    "reais": "BRL",
+    "rand": "ZAR",
+    "won": "KRW",
+    "lira": "TRY",
+    "lire": "TRY",
+    "rouble": "RUB",
+    "roubles": "RUB",
+    "ruble": "RUB",
+    "rubles": "RUB",
+    "zloty": "PLN",
+    "zlotys": "PLN",
+    "zlotych": "PLN",
+    "dirham": "AED",
+    "dirhams": "AED",
+    "riyal": "SAR",
+    "riyals": "SAR",
+    "rial": "IRR",
+    "rials": "IRR",
+    "baht": "THB",
+    "ringgit": "MYR",
+    "rupiah": "IDR",
+    "shekel": "ILS",
+    "shekels": "ILS",
+    "dinar": "KWD",
+    "dinars": "KWD",
+    "forint": "HUF",
+    "forints": "HUF",
+    "koruna": "CZK",
+    "naira": "NGN",
+    "cedi": "GHS",
+    "cedis": "GHS",
+    "hryvnia": "UAH",
+    "taka": "BDT",
+}
+# Names that are also everyday English ("pound for pound", "we won", "Rand
+# as a name", "Euro" for the football tournament, "a yen for"). They count next to an
+# amount, or after "in" ("billed in pounds"), but not anywhere else.
+_AMBIGUOUS_NAMES = frozenset(
+    {"dollar", "dollars", "euro", "pound", "pounds", "quid", "rand", "won", "yen"}
+)
+_NAME_WORDS = "|".join(sorted(_CURRENCY_NAMES, key=len, reverse=True))
+# A country or nationality that qualifies a dollar or "$": "Canadian
+# dollars", "Canadian $50k", "50k dollars Canadian", "$50k (Canadian)".
+_DOLLAR_NATIONS = {
+    "canadian": "CAD",
+    "canada": "CAD",
+    "australian": "AUD",
+    "australia": "AUD",
+    "aussie": "AUD",
+    "new zealand": "NZD",
+    "kiwi": "NZD",
+    "hong kong": "HKD",
+    "singapore": "SGD",
+    "singaporean": "SGD",
+    "taiwan": "TWD",
+    "taiwanese": "TWD",
+    "new taiwan": "TWD",
+    "mexican": "MXN",
+    "mexico": "MXN",
+    "brazilian": "BRL",
+    "argentine": "ARS",
+    "argentinian": "ARS",
+    "chilean": "CLP",
+    "colombian": "COP",
+    "jamaican": "JMD",
+    "bahamian": "BSD",
+    "barbadian": "BBD",
+    "belize": "BZD",
+    "bermudian": "BMD",
+    "brunei": "BND",
+    "fijian": "FJD",
+    "liberian": "LRD",
+    "namibian": "NAD",
+    "guyanese": "GYD",
+    "trinidad": "TTD",
+    "east caribbean": "XCD",
+    "cayman": "KYD",
+    "zimbabwe": "ZWG",
+    "zimbabwean": "ZWG",
+}
+# Abbreviations, case-sensitive so ordinary words don't match ("Can $50k
+# cover it?" is a question, so "Can" is only read glued to "$").
+_NATION_ABBREVIATIONS = {"CDN": "CAD", "Cdn": "CAD", "AUS": "AUD", "Aus": "AUD", "Mex": "MXN"}
+_NATION_WORDS = "|".join(sorted(_DOLLAR_NATIONS, key=len, reverse=True)).replace(" ", r"\s+")
+_NATION_ABBREVS = "|".join(sorted(_NATION_ABBREVIATIONS, key=len, reverse=True))
+# Short prefixes that can stand apart from the "$" ("C $50k", "NZ $50k").
+# "A", "S" and "R" are left out: "A $50k budget" is a sentence.
+_SPACED_PREFIXES = "C|CA|CDN|AU|NZ|HK|SG|MX|NT"
 # A currency just before the amount: a symbol ("$"), a code ("CAD"), both
 # ("CAD $"), or a prefixed dollar ("C$").
 _CURRENCY_BEFORE = re.compile(
@@ -118,26 +258,58 @@ _CURRENCY_BEFORE = re.compile(
 # A currency just after the amount: "50k CAD", "$50k (CAD)", "$50k in CAD",
 # "50k dollars".
 _CURRENCY_AFTER = re.compile(
-    r"^\s*(?:(?:\(\s*|in\s+)?\b(" + _CURRENCY_CODES + r")\b\s*\)?|(dollars?|euros?)\b)",
+    r"^\s*(?:"
+    # A nationality only when it plainly qualifies the amount: "50k dollars
+    # Canadian", "$50k (Canadian)", "$50k Canadian dollars", "$50k
+    # Canadian." or "$50k Cdn.", but not "$250k Canadian sports campaign".
+    r"(?:dollars?\s+\(?\s*(?P<n1>" + _NATION_WORDS + r")\b\s*\)?"
+    r"|\(\s*(?P<n2>" + _NATION_WORDS + r")\s*\)"
+    r"|(?P<n3>" + _NATION_WORDS + r")\s+dollars?\b"
+    r"|(?P<n4>" + _NATION_WORDS + r")(?=\s*(?:[,.;:!?)]|$))"
+    r"|(?-i:(?P<n5>" + _NATION_ABBREVS + r"))\b\.?)"
+    # "50k CAD", "$50k (CAD)", "$50k in CAD"
+    r"|(?:\(\s*|in\s+)?\b(?P<code>" + _CURRENCY_CODES + "|" + _LOWERCASE_AFTER_CODES + r")\b\s*\)?"
+    # "50k dollars", "50,000 pounds", "50k Swiss francs"
+    r"|(?-i:(?:[A-Z][a-z]+\s+){0,2})\b(?P<word>" + _NAME_WORDS + r")\b(?!['’]\w)"
+    # A symbol written after the amount: "60k€", "50,000 £".
+    # Not the "$" of the next amount ("line 5 $5 CPM").
+    r"|(?P<after_sym>[$€£¥₹])(?!\s*\d)"
+    r")",
     re.IGNORECASE,
 )
 # Elsewhere in the brief: a currency code in capitals ("billed in PLN"), or a
 # qualified dollar ("Canadian dollars", "NT$"). Either means a bare "$" or
 # "dollars" can't be taken as USD.
 _CODE_IN_BRIEF = re.compile(r"\b[A-Z]{3}\b")
-_WORD_BEFORE_DOLLARS = re.compile(
-    r"(?:\b([A-Za-z]+)\s+)?\b([A-Za-z][A-Za-z.]*)\s+dollars?\b", re.IGNORECASE
-)
 _PREFIXED_DOLLAR = re.compile(_DOLLAR_PREFIX + r"\$")
-# Words before "dollars" that don't name another currency.
-_USD_WORDS = frozenset({"us", "u.s.", "usd", "american"})
-_PLAIN_WORDS = frozenset(
-    """
-    ad ads additional advertising all budget campaign ctv digital display extra
-    gross in incremental marketing media more net of our paid search social
-    spend the their total tv video working your
-    """.split()
+# "Canadian dollars", "Canadian $", "C $50k": a dollar that isn't US.
+# Any other word before "dollars" ("programmatic dollars", "top dollar")
+# leaves it USD.
+_NATION_DOLLAR = re.compile(
+    r"\b(?:"
+    + _NATION_WORDS
+    + r")\s*(?:dollars?\b|\$)|(?-i:\b(?:"
+    + _NATION_ABBREVS
+    + "|"
+    + _SPACED_PREFIXES
+    + r")\s+\$)",
+    re.IGNORECASE,
 )
+# A currency name that can't be an everyday word, anywhere in the brief.
+_NAME_IN_BRIEF = re.compile(
+    r"\b(?:"
+    + "|".join(sorted(set(_CURRENCY_NAMES) - _AMBIGUOUS_NAMES, key=len, reverse=True))
+    + r"|local\s+currenc(?:y|ies))\b",
+    re.IGNORECASE,
+)
+# "billed in pounds", "invoiced in try", "paid in local currency": a
+# currency named after "in", in any case.
+_IN_CURRENCY = re.compile(
+    r"\b(?:billed|invoiced|paid|priced|denominated|settled|quoted|charged|budgeted)\s+in\s+"
+    r"(?P<what>[A-Za-z]{3}\b|" + _NAME_WORDS + r"\b|local\s+currency\b)",
+    re.IGNORECASE,
+)
+_IN_NAME = re.compile(r"\bin\s+(?P<what>" + _NAME_WORDS + r")\b", re.IGNORECASE)
 # "budget of", "spend:", "total", optionally with a currency in between.
 _LABEL_BEFORE = re.compile(
     r"\b(?:budget|spend|total)\s*(?:of|is|=|:)?\s*(?:\b"
@@ -215,10 +387,14 @@ def _price_named_before(prompt: str, pos: int) -> bool:
     In "$15 CPMs on a $200k campaign" the CPM belongs to $15, so $200k is
     not a price.
     """
-    m = _PRICE_BEFORE.search(prompt, 0, pos)
+    # Only the text just before the amount matters; a window keeps a prompt
+    # with many amounts linear.
+    m = _PRICE_BEFORE.search(prompt, max(0, pos - _BEFORE_WINDOW), pos)
     if m is None:
         return False
-    return not re.search(r"\d\s*[kKmM]?\s*(?:/\s*|per\s+)?$", prompt[: m.start()])
+    return not re.search(
+        r"\d\s*[kKmM]?\s*(?:/\s*|per\s+)?$", prompt[max(0, m.start() - _BEFORE_WINDOW) : m.start()]
+    )
 
 
 def _amount_currency(sym: re.Match | None, code_after: re.Match | None) -> tuple[str | None, bool]:
@@ -226,27 +402,42 @@ def _amount_currency(sym: re.Match | None, code_after: re.Match | None) -> tuple
 
     ``(currency, explicit)``: currency is None when there isn't one; explicit
     is True when an ISO code or a dollar prefix names it, rather than a bare
-    symbol or "dollars". An ISO code (before or after the amount) or a dollar
-    prefix says which currency a symbol means, so "$50,000 CAD" is CAD, not
-    USD. Codes that disagree with each other or with the symbol ("CAD $50,000
-    USD", "€50,000 USD"), and letters on a "$" that aren't a known prefix
+    symbol or a word. An ISO code (before or after the amount), a dollar
+    prefix or a nationality ("$50k Canadian") says which currency a symbol
+    means, so "$50,000 CAD" is CAD, not USD. Codes, prefixes and words that
+    disagree with each other or with the symbol ("CAD $50,000 USD", "€50,000
+    USD", "us$50k euros"), and letters on a "$" that aren't a known prefix
     ("X$50k"), give a currency that isn't USD, so the buyer is asked.
     """
     symbol = None
     codes: set[str] = set()
+    if code_after and code_after.group("after_sym"):
+        symbol = code_after.group("after_sym")
     if sym:
-        symbol = sym.group("code_sym") or sym.group("sym")
+        before = sym.group("code_sym") or sym.group("sym")
+        if symbol and before and before != symbol:
+            codes.add(_CURRENCY_SYMBOLS[symbol])  # "$50k€": two symbols disagree
+        symbol = before or symbol
         if sym.group("code"):
             codes.add(sym.group("code").upper())
         prefix = sym.group("prefix")
         if prefix and prefix.lower() not in _NOT_A_PREFIX:
             codes.add(_DOLLAR_PREFIXES.get(prefix.upper(), f"{prefix}$"))
-    if code_after and code_after.group(1):
-        codes.add(code_after.group(1).upper())
-    explicit = bool(codes)  # so far only codes and prefixes, not words
-    if code_after and code_after.group(2):
-        word_currency = _CURRENCY_WORDS.get(code_after.group(2).lower())
-        if word_currency and not (symbol == "$" and codes):
+    if code_after and code_after.group("code"):
+        codes.add(code_after.group("code").upper())
+    nation = code_after and next(
+        (g for g in code_after.group("n1", "n2", "n3", "n4", "n5") if g), None
+    )
+    if nation:
+        nation = re.sub(r"\s+", " ", nation)
+        codes.add(_NATION_ABBREVIATIONS.get(nation) or _DOLLAR_NATIONS.get(nation.lower(), nation))
+    explicit = bool(codes)  # so far only codes, prefixes and nations, not words
+    if code_after and code_after.group("word"):
+        word_currency = _CURRENCY_NAMES[code_after.group("word").lower()]
+        # "dollars" after a dollar code or prefix ("C$50k dollars", "USD 50k
+        # dollars") says nothing new; any other word that disagrees is a conflict.
+        dollar_codes = _SYMBOL_COMPATIBLE["$"]
+        if not (word_currency == "USD" and codes and codes <= dollar_codes):
             codes.add(word_currency)
     if not codes:
         return (_CURRENCY_SYMBOLS.get(symbol) if symbol else None), False
@@ -261,19 +452,27 @@ def _amount_currency(sym: re.Match | None, code_after: re.Match | None) -> tuple
 def _other_currencies(prompt: str) -> list[str]:
     """Signs anywhere in the brief of a currency other than USD.
 
-    A currency code in capitals ("billed in PLN"), a dollar qualified by a
-    word that isn't US ("Canadian dollars"), or letters on a "$" that don't
-    make it US$ ("NT$", "c$"). With any of these, a bare "$" or "dollars"
-    can't be read as USD.
+    A currency code in capitals ("billed in PLN"), a currency name ("paid in
+    rupees", "local currency"), any code or name after "billed/invoiced/paid
+    in" ("invoiced in try"), a dollar qualified by a country ("Canadian
+    dollars", "Canadian $", "C $50k"), or letters on a "$" that don't make
+    it US$ ("NT$", "c$"). With any of these, a bare "$" or "dollars" can't
+    be read as USD. Other words before "dollars" ("programmatic dollars")
+    don't name a currency.
     """
     found = [c for c in _CODE_IN_BRIEF.findall(prompt) if c in _ISO_4217 - _CODE_WORDS - {"USD"}]
-    for m in _WORD_BEFORE_DOLLARS.finditer(prompt):
-        first, word = m.group(1), m.group(2)
-        if word.lower() in _USD_WORDS | _PLAIN_WORDS or word.lower() in _MULTIPLIERS:
-            continue
-        # Keep a two-word name whole: "Hong Kong dollars", "New Zealand dollars".
-        named = first and first[0].isupper() and word[0].isupper()
-        found.append(m.group(0) if named else m.group(0)[m.start(2) - m.start() :])
+    found += [m.group(0) for m in _NAME_IN_BRIEF.finditer(prompt)]
+    for m in _IN_CURRENCY.finditer(prompt):
+        what = m.group("what")
+        if what.upper() in _ISO_4217 - {"USD"} or what.lower() in _CURRENCY_NAMES:
+            if _CURRENCY_NAMES.get(what.lower()) != "USD":
+                found.append(what)
+        elif what.lower().startswith("local"):
+            found.append(what)
+    for m in _IN_NAME.finditer(prompt):
+        if _CURRENCY_NAMES[m.group("what").lower()] != "USD":
+            found.append(m.group("what"))
+    found += [" ".join(m.group(0).split()) for m in _NATION_DOLLAR.finditer(prompt)]
     for m in _PREFIXED_DOLLAR.finditer(prompt):
         letters = m.group(0)[:-1]
         if letters.upper() != "US" and letters.lower() not in _NOT_A_PREFIX:
@@ -357,20 +556,9 @@ def _parse_budget_detail(prompt: str) -> tuple[float | None, str | None]:
             f"Can't tell what amount {', '.join(unclear)} is. Write the budget with "
             'comma thousands, for example "250,000" or "$250K".'
         )
-    foreign = [a["text"] for a in pool if a["currency"] != "USD"]
-    if foreign:
-        return None, (
-            f"Only USD budgets are supported here; the request gives {', '.join(foreign)}. "
-            "Restate the budget in USD."
-        )
-    assumed = [a["text"] for a in pool if not a["explicit"]]
-    others = _other_currencies(prompt) if assumed else []
-    if others:
-        return None, (
-            f"Only USD budgets are supported here; the request gives {', '.join(assumed)} "
-            f"but also mentions {', '.join(others)}. Restate the budget in USD, for "
-            'example "$250,000 USD".'
-        )
+    currency_error = _currency_error(prompt, pool)
+    if currency_error:
+        return None, currency_error
     values = sorted({a["value"] for a in pool if a["value"] and a["value"] > 0})
     if not values:
         return None, None
@@ -379,7 +567,41 @@ def _parse_budget_detail(prompt: str) -> tuple[float | None, str | None]:
             f"The request gives more than one amount ({', '.join(a['text'] for a in pool)}). "
             'Say which is the budget, for example "budget $250K".'
         )
+    if not math.isfinite(values[0]) or values[0] < _MIN_BUDGET:
+        text = next(a["text"] for a in pool if a["value"] == values[0])
+        return None, (
+            f"Can't tell what budget {text} is: it reads as ${values[0]:,.2f}. Write the "
+            'budget in full or with K or M, for example "$2,500,000" or "$2.5M".'
+        )
     return values[0], None
+
+
+def _currency_error(prompt: str, pool: list[dict[str, Any]] | None = None) -> str | None:
+    """Why the budget in the prompt can't be taken as USD, or None.
+
+    ``pool`` is the candidate budget amounts; without it they're read from
+    the prompt. An amount in another currency is refused; so is a bare "$",
+    "dollars" or no symbol when the brief names another currency anywhere.
+    """
+    if pool is None:
+        amounts, _ = _money_amounts(prompt)
+        pool = [a for a in amounts if a["labelled"]] or amounts
+    foreign = [a["text"] for a in pool if a["currency"] != "USD"]
+    if foreign:
+        return (
+            f"Only USD budgets are supported here; the request gives {', '.join(foreign)}. "
+            "Restate the budget in USD."
+        )
+    assumed = [a["text"] for a in pool if not a["explicit"]]
+    others = _other_currencies(prompt) if assumed or not pool else []
+    if others:
+        gives = f"gives {', '.join(assumed)} but also " if assumed else ""
+        return (
+            f"Only USD budgets are supported here; the request {gives}mentions "
+            f"{', '.join(others)}. Restate the budget in USD, for example "
+            '"$250,000 USD".'
+        )
+    return None
 
 
 def _parse_budget(prompt: str) -> float | None:
@@ -584,6 +806,11 @@ def run_campaign_plan(prompt: str, brief: dict[str, Any] | None = None) -> dict[
     # Use pre-extracted brief or parse one from the prompt
     if brief is None:
         brief = _parse_brief_from_prompt(prompt)
+    elif isinstance(prompt, str) and _currency_error(prompt):
+        # A pre-extracted budget is a number with no currency: the prompt
+        # still decides whether it can be read as USD.
+        brief = dict(brief)
+        brief["parse_errors"] = [_currency_error(prompt), *(brief.get("parse_errors") or [])]
 
     # Ensure target_audience is a dict (LLM may return a string)
     if isinstance(brief.get("target_audience"), str):

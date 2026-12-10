@@ -208,6 +208,142 @@ class TestUsdIsFoundNotAssumed:
         assert brief["budget"] in (50_000, 250_000)
 
 
+class TestCurrencyNamesAndMultipliers:
+    """Currency names, qualified dollars and multiplier words (review of 941bbda)."""
+
+    @pytest.mark.parametrize(
+        "prompt,mentions",
+        [
+            # A currency name next to the amount.
+            ("budget 50,000 pounds for Q1 2027", "50,000 pounds"),
+            ("budget 3,000,000 yen for Q1 2027", "3,000,000 yen"),
+            ("budget 500,000 rupees", "500,000 rupees"),
+            ("budget 300,000 yuan", "300,000 yuan"),
+            ("budget 50,000 pesos", "50,000 pesos"),
+            ("budget 50k Swiss francs", "50k Swiss francs"),
+            ("budget 1.2m South African rand", "1.2m South African rand"),
+            ("budget 500k kroner", "500k kroner"),
+            ("budget 50,000 quid for the UK push", "50,000 quid"),
+            # Anywhere in the brief, or after "billed/paid/invoiced in".
+            ("budget $50k in local currency for Q1 2027", "local currency"),
+            ("budget $50k (local currency)", "local currency"),
+            ("budget $50k, paid in rupees", "rupees"),
+            ("budget $50k, billed in pounds", "pounds"),
+            ("budget $50k in yen", "yen"),
+            ("budget $50k invoiced in TRY", "TRY"),
+            ("budget $50k billed in pln", "pln"),
+            # Lowercase code-words right after the amount.
+            ("budget 50,000 php", "50,000 php"),
+            ("budget 50k cny", "50k cny"),
+            # A dollar qualified by a country, before or after.
+            ("budget Canadian $50k", "Canadian $"),
+            ("budget C $50k", "C $"),
+            ("budget CA $50k", "CA $"),
+            ("budget $50k Cdn.", "$50k Cdn."),
+            ("budget 50k dollars Canadian", "50k dollars Canadian"),
+            ("budget 50k (Canadian)", "50k (Canadian)"),
+            ("budget of 50k dollars (Australian)", "50k dollars (Australian)"),
+            # A symbol after the amount.
+            ("budget 60k€", "60k€"),
+            ("budget 50,000 £", "50,000 £"),
+            # A prefixed "$" elsewhere in the brief.
+            ("budget $50k; the team prices in NT$", "NT$"),
+            # A currency word that disagrees with the code or prefix.
+            ("budget us$50k euros", "us$50k euros"),
+            ("budget USD $50k euros", "USD $50k euros"),
+            ("budget £50k dollars", "£50k dollars"),
+        ],
+    )
+    def test_other_currency_is_asked_not_planned_as_usd(self, prompt, mentions):
+        brief = _parse(prompt)
+        assert brief["budget"] is None
+        assert "Only USD budgets are supported" in brief["parse_errors"][0]
+        assert mentions in brief["parse_errors"][0]
+
+    def test_usd_amount_is_explicit_so_a_currency_elsewhere_is_fine(self):
+        # "USD" or "US$" on the amount wins; a bare "$" or "dollars" doesn't.
+        assert _parse("budget $50k USD, billed in PLN")["budget"] == 50_000
+        assert _parse("budget US$50k, billed in PLN")["budget"] == 50_000
+        assert _parse("budget $50k dollars, billed in PLN")["budget"] is None
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            # Any other word before "dollar(s)" leaves it USD.
+            "budget $250k, moving programmatic dollars into CTV",
+            "budget $250k, shift linear dollars to streaming",
+            "budget $250k of upfront dollars",
+            "budget $250k client dollars",
+            "budget $250k for top dollar placements",
+            "budget $250k, every dollar on CTV",
+            "budget $250k for Dollar General shoppers",
+            # Currency names that are also English.
+            "budget $250k; we won the pitch, so make it count",
+            "budget $250k, the brand won't run on news",
+            "budget $250k won't cover CTV, so plan display",
+            "budget $250k, pound the pavement messaging",
+            "budget $250k for a Euro 2028 football push",
+            "budget $250k, the yen for adventure campaign",
+            "budget $250k for real results",
+            # A country that isn't qualifying the dollar.
+            "budget $250k for Canadian sports fans",
+            "Plan a $250k Canadian whisky campaign for Q1 2027",
+            "budget $250k targeting Mexico and Canada audiences",
+            # "A $" is a sentence, "60k$" is not a prefix, "of$" is a word.
+            "A $250k budget for Q1 2027",
+            "budget 250k$ for Q1 2027",
+            "budget total of$250k",
+            # The "$" of the next amount isn't this amount's currency.
+            "budget $250k, line 5 $5 CPM",
+            "Plan a $250k campaign across 4 $12 CPM deals",
+        ],
+    )
+    def test_usd_still_plans(self, prompt):
+        brief = _parse(prompt)
+        assert "parse_errors" not in brief, brief.get("parse_errors")
+        assert brief["budget"] == 250_000
+
+    @pytest.mark.parametrize(
+        "prompt,expected",
+        [
+            ("budget $2.5 mil for Q1 2027", 2_500_000),
+            ("budget $50 grand for Q1 2027", 50_000),
+            ("budget $2.5mn", 2_500_000),
+            ("budget $3 mio", 3_000_000),
+            ("budget $1.5 millions", 1_500_000),
+            ("budget $2.5 B", 2_500_000_000),
+            ("budget 250 thou", 250_000),
+            ("budget $250 thousands", 250_000),
+            ("budget $5 lakh", 500_000),
+            ("budget $2 crore", 20_000_000),
+            ("budget 2.5 mil dollars", 2_500_000),
+        ],
+    )
+    def test_multiplier_words_are_read(self, prompt, expected):
+        brief = _parse(prompt)
+        assert "parse_errors" not in brief, brief.get("parse_errors")
+        assert brief["budget"] == expected
+
+    @pytest.mark.parametrize(
+        "prompt,reads_as",
+        [
+            # A misread or unknown multiplier must not become a tiny budget.
+            ("budget $500 for Q1 2027", "$500.00"),
+            ("budget $999", "$999.00"),
+            ("budget $50kCAD", "$50.00"),
+            ("budget $" + "9" * 400, "$inf"),
+        ],
+    )
+    def test_implausible_budget_is_asked(self, prompt, reads_as):
+        brief = _parse(prompt)
+        assert brief["budget"] is None
+        assert "Can't tell what budget" in brief["parse_errors"][0]
+        assert f"reads as {reads_as}" in brief["parse_errors"][0]
+
+    def test_smallest_plausible_budget_plans(self):
+        assert _parse("budget $1,000 test")["budget"] == 1_000
+
+
 class TestFlight:
     @pytest.mark.parametrize(
         "prompt,start,end",
@@ -337,6 +473,8 @@ class TestRunCampaignPlanBudget:
             "budget 50,000 Canadian dollars for Q1 2027",
             "budget CAD c$50k for Q1 2027",
             "budget $50k (CAD) for Q1 2027",
+            "budget 50,000 pounds for Q1 2027",
+            "budget $50k in local currency for Q1 2027",
         ],
     )
     def test_non_usd_budget_never_creates_the_flow(self, prompt):
@@ -347,10 +485,40 @@ class TestRunCampaignPlanBudget:
         assert result["status"] == "validation_failed"
         assert "Only USD budgets are supported" in result["errors"][0]
 
+    def test_multiplier_too_small_never_creates_the_flow(self):
+        with patch("ad_buyer.flows.deal_booking_flow.DealBookingFlow") as flow_cls:
+            result = run_campaign_plan("budget $500 for Q1 2027")
+
+        flow_cls.assert_not_called()
+        assert result["status"] == "validation_failed"
+        assert "Can't tell what budget $500 is" in result["errors"][0]
+
+    def test_pre_extracted_budget_still_needs_a_usd_prompt(self):
+        brief = {
+            "name": "Test",
+            "objectives": ["awareness"],
+            "budget": 50_000,
+            "start_date": "2027-01-01",
+            "end_date": "2027-03-31",
+            "target_audience": {"description": "general"},
+        }
+        with patch("ad_buyer.flows.deal_booking_flow.DealBookingFlow") as flow_cls:
+            result = run_campaign_plan("budget 50,000 CAD for Q1 2027", brief)
+
+        flow_cls.assert_not_called()
+        assert result["status"] == "validation_failed"
+        assert "the request gives 50,000 CAD" in result["errors"][0]
+
     @pytest.mark.parametrize(
-        "prompt", ["budget $50,000 USD for Q1 2027", "budget $50,000 for Q1 2027"]
+        "prompt,expected",
+        [
+            ("budget $50,000 USD for Q1 2027", 50_000),
+            ("budget $50,000 for Q1 2027", 50_000),
+            ("budget $2.5 mil for Q1 2027", 2_500_000),
+            ("budget $50 grand for Q1 2027", 50_000),
+        ],
     )
-    def test_dollar_budget_in_usd_still_reaches_the_flow(self, prompt):
+    def test_dollar_budget_in_usd_still_reaches_the_flow(self, prompt, expected):
         seen = {}
 
         class FakeFlow:
@@ -367,8 +535,8 @@ class TestRunCampaignPlanBudget:
             fake_date.today.return_value = TODAY
             result = run_campaign_plan(prompt)
 
-        assert seen["brief"]["budget"] == 50_000
-        assert result["total_budget"] == 50_000
+        assert seen["brief"]["budget"] == expected
+        assert result["total_budget"] == expected
 
     @pytest.mark.parametrize("budget", [0, -5, None, "abc"])
     def test_bad_pre_extracted_budget_is_not_replaced_with_100k(self, budget):
