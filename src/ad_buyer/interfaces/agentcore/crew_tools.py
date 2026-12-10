@@ -193,12 +193,31 @@ _CURRENCY_NAMES = {
     "cedis": "GHS",
     "hryvnia": "UAH",
     "taka": "BDT",
+    "shilling": "KES",
+    "shillings": "KES",
+    "tenge": "KZT",
+    "kwacha": "ZMW",
+    "bolivar": "VES",
+    "bolivares": "VES",
+    "bolívar": "VES",
+    "bolívares": "VES",
+    "colones": "CRC",
+    "soles": "PEN",
+    "loonie": "CAD",
+    "loonies": "CAD",
+    "toonies": "CAD",
+    "leu": "RON",
+    "lei": "RON",
+    "leva": "BGN",
+    "dong": "VND",
 }
-# Names that are also everyday English ("pound for pound", "we won", "Rand
-# as a name", "Euro" for the football tournament, "a yen for"). They count next to an
-# amount, or after "in" ("billed in pounds"), but not anywhere else.
+# Names that are also everyday words ("pound for pound", "we won", "Rand"
+# as a name, "Euro" for the football tournament, "a yen for", a "lei" of
+# flowers, shoe "soles"). They count next to an amount, or after "in" ("billed in
+# pounds"), but not anywhere else.
 _AMBIGUOUS_NAMES = frozenset(
     {"dollar", "dollars", "euro", "pound", "pounds", "quid", "rand", "won", "yen"}
+    | {"dong", "lei", "leva", "soles", "loonies"}
 )
 _NAME_WORDS = "|".join(sorted(_CURRENCY_NAMES, key=len, reverse=True))
 # A country or nationality that qualifies a dollar or "$": "Canadian
@@ -245,6 +264,23 @@ _DOLLAR_NATIONS = {
 _NATION_ABBREVIATIONS = {"CDN": "CAD", "Cdn": "CAD", "AUS": "AUD", "Aus": "AUD", "Mex": "MXN"}
 _NATION_WORDS = "|".join(sorted(_DOLLAR_NATIONS, key=len, reverse=True)).replace(" ", r"\s+")
 _NATION_ABBREVS = "|".join(sorted(_NATION_ABBREVIATIONS, key=len, reverse=True))
+# Short forms that qualify a dollar only when "dollars" or "funds" follows
+# ("HK dollars", "NZ dollars", "CDN funds"); on their own after an amount
+# they could be a place ("$50k CA and NY").
+_DOLLAR_ABBREVIATIONS = {
+    **_NATION_ABBREVIATIONS,
+    "CA": "CAD",
+    "CAN": "CAD",
+    "AU": "AUD",
+    "NZ": "NZD",
+    "HK": "HKD",
+    "SG": "SGD",
+    "NT": "TWD",
+    "MX": "MXN",
+}
+_DOLLAR_ABBREVS = "|".join(sorted(_DOLLAR_ABBREVIATIONS, key=len, reverse=True))
+# What a nationality qualifies: "Canadian dollars", "Canadian funds".
+_DOLLAR_WORD = r"(?:dollars?|funds)\b"
 # Short prefixes that can stand apart from the "$" ("C $50k", "NZ $50k").
 # "A", "S" and "R" are left out: "A $50k budget" is a sentence.
 _SPACED_PREFIXES = "C|CA|CDN|AU|NZ|HK|SG|MX|NT"
@@ -263,14 +299,22 @@ _CURRENCY_AFTER = re.compile(
     # Canadian", "$50k (Canadian)", "$50k Canadian dollars", "$50k
     # Canadian." or "$50k Cdn.", but not "$250k Canadian sports campaign".
     r"(?:dollars?\s+\(?\s*(?P<n1>" + _NATION_WORDS + r")\b\s*\)?"
-    r"|\(\s*(?P<n2>" + _NATION_WORDS + r")\s*\)"
-    r"|(?P<n3>" + _NATION_WORDS + r")\s+dollars?\b"
-    r"|(?P<n4>" + _NATION_WORDS + r")(?=\s*(?:[,.;:!?)]|$))"
+    r"|\(\s*(?P<n2>" + _NATION_WORDS + r"|(?-i:" + _DOLLAR_ABBREVS + r"))"
+    r"(?:\s+" + _DOLLAR_WORD + r")?\s*\)"
+    r"|(?P<n3>"
+    + _NATION_WORDS
+    + r"|(?-i:"
+    + _DOLLAR_ABBREVS
+    + r")|hk|nz|sg|cdn)[\s-]+"
+    + _DOLLAR_WORD
+    + r"|(?P<n4>"
+    + _NATION_WORDS
+    + r")(?=\s*(?:[,.;:!?)]|$))"
     r"|(?-i:(?P<n5>" + _NATION_ABBREVS + r"))\b\.?)"
     # "50k CAD", "$50k (CAD)", "$50k in CAD"
     r"|(?:\(\s*|in\s+)?\b(?P<code>" + _CURRENCY_CODES + "|" + _LOWERCASE_AFTER_CODES + r")\b\s*\)?"
     # "50k dollars", "50,000 pounds", "50k Swiss francs"
-    r"|(?-i:(?:[A-Z][a-z]+\s+){0,2})\b(?P<word>" + _NAME_WORDS + r")\b(?!['’]\w)"
+    r"|\(?\s*(?-i:(?:[A-Z][a-z]+\s+){0,2})\b(?P<word>" + _NAME_WORDS + r")\b(?!['’]\w)\s*\)?"
     # A symbol written after the amount: "60k€", "50,000 £".
     # Not the "$" of the next amount ("line 5 $5 CPM").
     r"|(?P<after_sym>[$€£¥₹])(?!\s*\d)"
@@ -288,7 +332,13 @@ _PREFIXED_DOLLAR = re.compile(_DOLLAR_PREFIX + r"\$")
 _NATION_DOLLAR = re.compile(
     r"\b(?:"
     + _NATION_WORDS
-    + r")\s*(?:dollars?\b|\$)|(?-i:\b(?:"
+    + r")[\s-]*(?:"
+    + _DOLLAR_WORD
+    + r"|\$)|(?:(?-i:\b(?:"
+    + _DOLLAR_ABBREVS
+    + r"))|\b(?:hk|nz|sg|cdn))[\s-]+"
+    + _DOLLAR_WORD
+    + r"|(?-i:\b(?:"
     + _NATION_ABBREVS
     + "|"
     + _SPACED_PREFIXES
@@ -430,7 +480,11 @@ def _amount_currency(sym: re.Match | None, code_after: re.Match | None) -> tuple
     )
     if nation:
         nation = re.sub(r"\s+", " ", nation)
-        codes.add(_NATION_ABBREVIATIONS.get(nation) or _DOLLAR_NATIONS.get(nation.lower(), nation))
+        codes.add(
+            _DOLLAR_ABBREVIATIONS.get(nation)
+            or _DOLLAR_ABBREVIATIONS.get(nation.upper())
+            or _DOLLAR_NATIONS.get(nation.lower(), nation)
+        )
     explicit = bool(codes)  # so far only codes, prefixes and nations, not words
     if code_after and code_after.group("word"):
         word_currency = _CURRENCY_NAMES[code_after.group("word").lower()]
@@ -461,7 +515,21 @@ def _other_currencies(prompt: str) -> list[str]:
     don't name a currency.
     """
     found = [c for c in _CODE_IN_BRIEF.findall(prompt) if c in _ISO_4217 - _CODE_WORDS - {"USD"}]
-    found += [m.group(0) for m in _NAME_IN_BRIEF.finditer(prompt)]
+    for m in _NAME_IN_BRIEF.finditer(prompt):
+        # A capitalised singular name mid-sentence is a brand or a person
+        # ("the Rupee card", "Peso Pluma"). Plural, lowercase or capitals,
+        # in brackets, after a dash or colon, or at the start of a sentence,
+        # it's the currency ("Indian Rupees", "(Rupees)", "currency: Rupees").
+        name = m.group(0)
+        before = prompt[max(0, m.start() - 3) : m.start()]
+        if (
+            name.islower()
+            or name.isupper()
+            or name.lower().endswith("s")
+            or name.lower().startswith("local")
+            or re.search(r"(?:^|[.!?:;(\[\-–—]\s*)$", before)
+        ):
+            found.append(name)
     for m in _IN_CURRENCY.finditer(prompt):
         what = m.group("what")
         if what.upper() in _ISO_4217 - {"USD"} or what.lower() in _CURRENCY_NAMES:
@@ -569,6 +637,9 @@ def _parse_budget_detail(prompt: str) -> tuple[float | None, str | None]:
         )
     if not math.isfinite(values[0]) or values[0] < _MIN_BUDGET:
         text = next(a["text"] for a in pool if a["value"] == values[0])
+        # Quote what was written up to the next space ("$50kCAD", not "$50").
+        token = re.search(re.escape(text) + r"\S*", prompt)
+        text = token.group(0).rstrip(".,;:") if token else text
         return None, (
             f"Can't tell what budget {text} is: it reads as ${values[0]:,.2f}. Write the "
             'budget in full or with K or M, for example "$2,500,000" or "$2.5M".'

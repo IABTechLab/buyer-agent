@@ -243,6 +243,33 @@ class TestCurrencyNamesAndMultipliers:
             ("budget 50k dollars Canadian", "50k dollars Canadian"),
             ("budget 50k (Canadian)", "50k (Canadian)"),
             ("budget of 50k dollars (Australian)", "50k dollars (Australian)"),
+            # Short country forms and "funds" (review of da2e6bd).
+            ("budget 50k HK dollars for Q1 2027", "50k HK dollars"),
+            ("budget 50k NZ dollars for Q1 2027", "50k NZ dollars"),
+            ("budget 50k hk dollars", "50k hk dollars"),
+            ("budget 75k CDN dollars", "75k CDN dollars"),
+            ("budget $50k Canadian funds", "$50k Canadian funds"),
+            ("budget $50k (Canadian funds)", "$50k (Canadian funds)"),
+            ("budget $40k (HK dollars)", "$40k (HK dollars)"),
+            ("budget 50k Canadian-dollar", "50k Canadian-dollar"),
+            ("budget $50k, Canadian-dollar invoices", "Canadian-dollar"),
+            ("budget $250k, invoiced in HK dollars", "HK dollars"),
+            # More currency names.
+            ("budget 500,000 Kenyan shillings", "500,000 Kenyan shillings"),
+            ("budget 2bn dong for Vietnam", "2bn dong"),
+            ("budget 50k Peruvian soles", "50k Peruvian soles"),
+            ("budget 200k Romanian lei", "200k Romanian lei"),
+            ("budget 5m Kazakh tenge", "5m Kazakh tenge"),
+            ("budget 1m Zambian kwacha", "1m Zambian kwacha"),
+            ("budget 5m bolívares", "5m bolívares"),
+            ("budget 20 million colones", "20 million colones"),
+            ("budget $50k in loonies", "loonies"),
+            # A capitalised name that is the currency, not a brand.
+            ("budget 50k (Rupees)", "50k (Rupees)"),
+            ("budget 50k in Indian Rupees", "Rupees"),
+            ("budget 50k - Rupees", "Rupees"),
+            ("budget $50k, costs in local terms (Peso)", "Peso"),
+            ("Pesos only. Budget 50,000", "Pesos"),
             # A symbol after the amount.
             ("budget 60k€", "60k€"),
             ("budget 50,000 £", "50,000 £"),
@@ -289,6 +316,19 @@ class TestCurrencyNamesAndMultipliers:
             "budget $250k for Canadian sports fans",
             "Plan a $250k Canadian whisky campaign for Q1 2027",
             "budget $250k targeting Mexico and Canada audiences",
+            # A capitalised singular name mid-sentence is a brand or a person.
+            "budget $250k for the Rupee card launch",
+            "budget $250k for Peso Pluma concert ads",
+            "budget $250k for the Lira guitar brand",
+            # Short forms and "funds" that don't qualify a dollar.
+            "budget $250k targeting CA and NY",
+            "budget $250k CA, NY and TX",
+            "budget $250k, the HK team reviews creative",
+            "budget $250k to raise funds for the charity",
+            "budget $250k in US funds",
+            # Names that are also everyday words, away from the amount.
+            "budget $250k for a running shoe soles campaign",
+            "budget $250k for Hawaiian lei festival ads",
             # "A $" is a sentence, "60k$" is not a prefix, "of$" is a word.
             "A $250k budget for Q1 2027",
             "budget 250k$ for Q1 2027",
@@ -339,6 +379,10 @@ class TestCurrencyNamesAndMultipliers:
         assert brief["budget"] is None
         assert "Can't tell what budget" in brief["parse_errors"][0]
         assert f"reads as {reads_as}" in brief["parse_errors"][0]
+
+    def test_implausible_budget_quotes_what_was_written(self):
+        error = _parse("budget $50kCAD for Q1 2027")["parse_errors"][0]
+        assert "Can't tell what budget $50kCAD is" in error
 
     def test_smallest_plausible_budget_plans(self):
         assert _parse("budget $1,000 test")["budget"] == 1_000
@@ -475,6 +519,8 @@ class TestRunCampaignPlanBudget:
             "budget $50k (CAD) for Q1 2027",
             "budget 50,000 pounds for Q1 2027",
             "budget $50k in local currency for Q1 2027",
+            "budget 50k HK dollars for Q1 2027",
+            "budget $50k Canadian funds for Q1 2027",
         ],
     )
     def test_non_usd_budget_never_creates_the_flow(self, prompt):
