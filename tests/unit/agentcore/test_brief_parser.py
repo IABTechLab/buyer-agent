@@ -145,6 +145,69 @@ class TestBudget:
         assert reason in brief["parse_errors"][0]
 
 
+class TestUsdIsFoundNotAssumed:
+    """A bare "$", "dollars" or no symbol means USD only when nothing in the
+    brief names another currency (review of 8fddcf5)."""
+
+    @pytest.mark.parametrize(
+        "prompt,mentions",
+        [
+            # Any ISO 4217 code, not just the common ones.
+            ("budget 50,000,000 KRW for Q1 2027", "50,000,000 KRW"),
+            ("budget 50k PLN for Q1 2027", "50k PLN"),
+            ("budget $50k (krw)", "$50k (krw)"),
+            # A word in front of "dollars" that isn't US.
+            ("budget 50,000 Canadian dollars for Q1 2027", "Canadian dollars"),
+            ("budget $50k Australian dollars for Q1 2027", "Australian dollars"),
+            ("budget $50k Hong Kong dollars", "Hong Kong dollars"),
+            # Letters on a "$" other than US, in any case, known or not.
+            ("budget NT$50k for Q1 2027", "NT$50k"),
+            ("budget CAD c$50k for Q1 2027", "c$50k"),
+            ("budget Can$50k", "Can$50k"),
+            ("budget X$50k", "X$50k"),
+            # A code in brackets, after "in", or elsewhere in the brief.
+            ("budget $50k (CAD) for Q1 2027", "$50k (CAD)"),
+            ("budget $50k in CAD for Q1 2027", "$50k in CAD"),
+            ("budget $50k, billed in PLN", "PLN"),
+        ],
+    )
+    def test_another_currency_anywhere_is_asked_not_planned_as_usd(self, prompt, mentions):
+        brief = _parse(prompt)
+        assert brief["budget"] is None
+        assert "Only USD budgets are supported" in brief["parse_errors"][0]
+        assert mentions in brief["parse_errors"][0]
+
+    @pytest.mark.parametrize("prompt", ["budget X$50k", "budget NT$50k", "budget c$50k"])
+    def test_letters_on_the_dollar_make_the_amount_itself_not_usd(self, prompt):
+        # Read from the amount, not only from the scan of the whole brief.
+        error = _parse(prompt)["parse_errors"][0]
+        assert f"the request gives {prompt.split()[-1]}." in error
+        assert "also mentions" not in error
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            "budget $50,000",
+            "budget $50,000 USD",
+            "budget US$50,000",
+            "budget $50k US dollars",
+            "budget $50k U.S. dollars",
+            "budget $50k in dollars",
+            "$250k in media dollars for Q1 2027",
+            # A code that is also a word or ad-tech term, away from the amount.
+            "budget $50k across ALL CTV inventory",
+            "budget $50k via the SSP and TTD",
+            "budget $50k for a CNY push on NPR",
+            # Stated in USD, so another currency mentioned elsewhere is fine.
+            "budget $50,000 USD, also running in CAD markets",
+        ],
+    )
+    def test_usd_still_plans(self, prompt):
+        brief = _parse(prompt)
+        assert "parse_errors" not in brief, brief.get("parse_errors")
+        assert brief["budget"] in (50_000, 250_000)
+
+
 class TestFlight:
     @pytest.mark.parametrize(
         "prompt,start,end",
@@ -266,6 +329,23 @@ class TestRunCampaignPlanBudget:
         assert result["status"] == "validation_failed"
         assert reason in result["errors"][0]
         assert result["approval_required"] is True
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            "budget 50,000,000 KRW for Q1 2027",
+            "budget 50,000 Canadian dollars for Q1 2027",
+            "budget CAD c$50k for Q1 2027",
+            "budget $50k (CAD) for Q1 2027",
+        ],
+    )
+    def test_non_usd_budget_never_creates_the_flow(self, prompt):
+        with patch("ad_buyer.flows.deal_booking_flow.DealBookingFlow") as flow_cls:
+            result = run_campaign_plan(prompt)
+
+        flow_cls.assert_not_called()
+        assert result["status"] == "validation_failed"
+        assert "Only USD budgets are supported" in result["errors"][0]
 
     @pytest.mark.parametrize(
         "prompt", ["budget $50,000 USD for Q1 2027", "budget $50,000 for Q1 2027"]
