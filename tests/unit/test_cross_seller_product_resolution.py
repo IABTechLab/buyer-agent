@@ -528,11 +528,12 @@ class TestLegacyPassthrough:
 
 
 class TestNegotiationUsesSellerLocalProductId:
-    async def test_negotiation_and_requote_use_quoted_product_id(
+    async def test_negotiation_uses_quoted_product_id_and_books_the_quoted_quote(
         self, mock_deals_client_factory, mock_event_bus
     ):
-        """Stage 3.5 must negotiate/re-quote the QUOTED product, never the
-        original recommendation's foreign ID."""
+        """Stage 3.5 must negotiate the QUOTED product, never the original
+        recommendation's foreign ID, and hand back seller B's own quote
+        (re-priced to the agreed CPM) for booking."""
         negotiation_client = AsyncMock()
         # Seller accepts the buyer's opening offer outright.
         negotiation_client.submit_proposal = AsyncMock(
@@ -562,13 +563,7 @@ class TestNegotiationUsesSellerLocalProductId:
             product_id="prod-b",
             final_cpm=14.0,
         )
-        requote = _quote(
-            quote_id="q-requote",
-            seller_id="seller-b",
-            product_id="prod-b",
-            final_cpm=10.0,
-        )
-        client_b.request_quote.side_effect = [high_quote, requote]
+        client_b.request_quote.return_value = high_quote
 
         results = await orchestrator.request_quotes_parallel(
             [_seller_card("seller-b", SELLER_B_URL)],
@@ -583,10 +578,14 @@ class TestNegotiationUsesSellerLocalProductId:
         assert records[0]["outcome"] == "accepted"
         # The proposal opened on the seller-local product id.
         assert negotiation_client.submit_proposal.call_args.kwargs["product_id"] == "prod-b"
-        # The post-agreement re-quote also targeted the seller-local id.
-        requote_request = client_b.request_quote.call_args.args[0]
-        assert requote_request.product_id == "prod-b"
         assert records[0]["product_id"] == "prod-b"
+        # No re-quote: the bookable result is seller B's own quote, re-priced
+        # to the agreed CPM.
+        assert client_b.request_quote.await_count == 1
+        negotiated = new_results[0].quote
+        assert negotiated.quote_id == "q-high"
+        assert negotiated.product.product_id == "prod-b"
+        assert negotiated.pricing.final_cpm == records[0]["agreed_cpm"] == 10.0
 
 
 # ---------------------------------------------------------------------------

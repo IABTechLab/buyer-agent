@@ -85,13 +85,23 @@ class GrantOrListDealsClient:
     when the RFQ target equaled the ceiling.
     """
 
-    def __init__(self, seller_url: str, quote_cpms: dict | None = None, **kwargs):
+    def __init__(
+        self,
+        seller_url: str,
+        quote_cpms: dict | None = None,
+        agreed_cpms: dict | None = None,
+        **kwargs,
+    ):
         self.seller_url = seller_url
         self.quote_requests: list[QuoteRequest] = []
         self.booking_requests = []
         # Shared across instances: the orchestrator constructs one client
         # for quoting and another for booking.
         self._quote_cpms: dict[str, float] = quote_cpms if quote_cpms is not None else {}
+        # Shared with the negotiation surface: quote_id -> agreed price for
+        # negotiations that concluded accepted (the seller's
+        # negotiation_by_quote index).
+        self._agreed_cpms: dict[str, float] = agreed_cpms if agreed_cpms is not None else {}
 
     def _price_for_target(self, target_cpm):
         if target_cpm is not None and target_cpm >= FLOOR:
@@ -118,7 +128,13 @@ class GrantOrListDealsClient:
 
     async def book_deal(self, booking_request) -> DealResponse:
         self.booking_requests.append(booking_request)
-        final_cpm = self._quote_cpms.get(booking_request.quote_id, LIST_PRICE)
+        # Mirror seller-agent deal_service.book_deal: a quote whose negotiation
+        # concluded accepted books at the AGREED price; any other quote books
+        # at its quoted price.
+        if booking_request.quote_id in self._agreed_cpms:
+            final_cpm = self._agreed_cpms[booking_request.quote_id]
+        else:
+            final_cpm = self._quote_cpms.get(booking_request.quote_id, LIST_PRICE)
         return DealResponse(
             deal_id="SLR-DEAL-NEGOTIATED",
             deal_type="PD",
@@ -137,10 +153,11 @@ class GrantOrListDealsClient:
 class FloorCounterNegotiationClient:
     """Negotiation surface that counters every proposal at the seller floor."""
 
-    def __init__(self):
+    def __init__(self, agreed_cpms: dict | None = None):
         self.proposals = []
         self.accepted = []
         self.declined = []
+        self._agreed_cpms: dict[str, float] = agreed_cpms if agreed_cpms is not None else {}
 
     async def submit_proposal(self, **kwargs):
         self.proposals.append(kwargs)
@@ -162,6 +179,10 @@ class FloorCounterNegotiationClient:
 
     async def accept(self, session):
         self.accepted.append(session)
+        # An accepted negotiation indexes the agreed price under the quote it
+        # concerns, which the deals surface honors at booking.
+        if session.quote_id is not None:
+            self._agreed_cpms[session.quote_id] = session.current_seller_price
         return {}
 
     async def decline(self, session):
@@ -338,14 +359,17 @@ class TestStage35ReachableEndToEnd:
         """brief target 25 / ceiling 32 vs $35-list, $28-floor seller."""
         clients: list[GrantOrListDealsClient] = []
         quote_cpms: dict[str, float] = {}
+        agreed_cpms: dict[str, float] = {}
 
         def factory(seller_url: str, **kwargs) -> GrantOrListDealsClient:
-            client = GrantOrListDealsClient(seller_url, quote_cpms=quote_cpms, **kwargs)
+            client = GrantOrListDealsClient(
+                seller_url, quote_cpms=quote_cpms, agreed_cpms=agreed_cpms, **kwargs
+            )
             clients.append(client)
             return client
 
         bus = RecordingBus()
-        negotiation_client = FloorCounterNegotiationClient()
+        negotiation_client = FloorCounterNegotiationClient(agreed_cpms=agreed_cpms)
         orchestrator = MultiSellerOrchestrator(
             registry_client=FakeRegistry(),
             deals_client_factory=factory,
@@ -372,12 +396,17 @@ class TestStage35ReachableEndToEnd:
         assert EventType.NEGOTIATION_STARTED in types
         assert EventType.NEGOTIATION_CONCLUDED in types
 
-        # Booked via the negotiated re-quote at the floor, under the ceiling.
+        # Booked on the ORIGINAL quote; the seller struck the agreed floor,
+        # under the ceiling. No re-quote was requested.
         assert result["status"] == "success"
         assert result["booked"] == 1
         booked = flow.state.booked_lines[0]
         assert booked.cpm == FLOOR
         assert booked.cpm <= CEILING
+        quote_requests = [q for c in clients for q in c.quote_requests]
+        assert len(quote_requests) == 1
+        booking_requests = [b for c in clients for b in c.booking_requests]
+        assert [b.quote_id for b in booking_requests] == ["q-1"]
 
     def test_negotiated_booking_never_at_list_price(self):
         flow, result, clients, bus, negotiation_client = self._run_flow()
