@@ -46,16 +46,46 @@ _AMOUNT_RE = re.compile(
 )
 _CURRENCY_CODES = "usd|eur|gbp|cad|aud|jpy|inr|chf|cny|sek|nok|dkk|nzd|sgd|hkd|mxn|brl|zar"
 _CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₹": "INR"}
+# Currencies a symbol can stand for. "$" alone means USD, but an ISO code
+# next to it ("$50,000 CAD", "CAD $50,000") or a prefix ("C$50,000") says
+# which dollar; a code a symbol can't stand for ("€50,000 USD") is a conflict.
+_SYMBOL_COMPATIBLE = {
+    "$": {"USD", "CAD", "AUD", "NZD", "HKD", "SGD", "MXN", "BRL"},
+    "¥": {"JPY", "CNY"},
+}
+# Letters written onto a "$" (uppercase only): US$, C$, A$, NZ$, HK$, S$, MX$, R$.
+_DOLLAR_PREFIXES = {
+    "US": "USD",
+    "C": "CAD",
+    "CA": "CAD",
+    "A": "AUD",
+    "AU": "AUD",
+    "NZ": "NZD",
+    "HK": "HKD",
+    "S": "SGD",
+    "SG": "SGD",
+    "MX": "MXN",
+    "R": "BRL",
+}
+_DOLLAR_PREFIX = "|".join(sorted(_DOLLAR_PREFIXES, key=len, reverse=True))
 _CURRENCY_WORDS = {"dollar": "USD", "dollars": "USD", "euro": "EUR", "euros": "EUR"}
-_CURRENCY_BEFORE = re.compile(r"(?:([$€£¥₹])|\b(" + _CURRENCY_CODES + r"))\s*$", re.IGNORECASE)
+# A currency just before the amount: a symbol ("$"), a code ("CAD"), both
+# ("CAD $"), or a prefixed dollar ("C$").
+_CURRENCY_BEFORE = re.compile(
+    r"(?:\b(?P<code>" + _CURRENCY_CODES + r")\b\s*(?P<code_sym>[$€£¥₹])?"
+    r"|(?:\b(?P<prefix>(?-i:" + _DOLLAR_PREFIX + r"))(?=\$))?(?P<sym>[$€£¥₹]))\s*$",
+    re.IGNORECASE,
+)
 _CURRENCY_AFTER = re.compile(
     r"^\s*(?:\b(" + _CURRENCY_CODES + r")\b|(dollars?|euros?)\b)", re.IGNORECASE
 )
 # "budget of", "spend:", "total", optionally with a currency in between.
 _LABEL_BEFORE = re.compile(
-    r"\b(?:budget|spend|total)\s*(?:of|is|=|:)?\s*(?:[$€£¥₹]|\b(?:"
+    r"\b(?:budget|spend|total)\s*(?:of|is|=|:)?\s*(?:\b(?:"
     + _CURRENCY_CODES
-    + r")\b)?\s*$",
+    + r")\b\s*)?(?:(?-i:"
+    + _DOLLAR_PREFIX
+    + r")?[$€£¥₹])?\s*$",
     re.IGNORECASE,
 )
 _LABEL_AFTER = re.compile(r"^\s*(?:budget|total)\b", re.IGNORECASE)
@@ -129,6 +159,39 @@ def _price_named_before(prompt: str, pos: int) -> bool:
     return not re.search(r"\d\s*[kKmM]?\s*(?:/\s*|per\s+)?$", prompt[: m.start()])
 
 
+def _amount_currency(sym: re.Match | None, code_after: re.Match | None) -> str | None:
+    """The currency written around an amount, or None when there isn't one.
+
+    An ISO code (before or after the amount) or a dollar prefix says which
+    currency a symbol means, so "$50,000 CAD" is CAD, not USD. Codes that
+    disagree with each other or with the symbol ("CAD $50,000 USD",
+    "€50,000 USD") give a currency that isn't USD, so the buyer is asked.
+    """
+    symbol = None
+    codes: set[str] = set()
+    if sym:
+        symbol = sym.group("code_sym") or sym.group("sym")
+        if sym.group("code"):
+            codes.add(sym.group("code").upper())
+        if sym.group("prefix"):
+            codes.add(_DOLLAR_PREFIXES[sym.group("prefix").upper()])
+    if code_after:
+        if code_after.group(1):
+            codes.add(code_after.group(1).upper())
+        else:
+            word_currency = _CURRENCY_WORDS.get((code_after.group(2) or "").lower())
+            if word_currency and not (symbol == "$" and codes):
+                codes.add(word_currency)
+    if not codes:
+        return _CURRENCY_SYMBOLS.get(symbol) if symbol else None
+    if len(codes) > 1:
+        return "/".join(sorted(codes))
+    (code,) = codes
+    if symbol and code not in _SYMBOL_COMPATIBLE.get(symbol, {_CURRENCY_SYMBOLS[symbol]}):
+        return f"{_CURRENCY_SYMBOLS[symbol]}/{code}"
+    return code
+
+
 def _money_amounts(prompt: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Every money amount in the prompt that could be the budget, plus rates.
 
@@ -144,20 +207,15 @@ def _money_amounts(prompt: str) -> tuple[list[dict[str, Any]], list[str]]:
         before, after = prompt[: m.start()], prompt[m.end() :]
         sym = _CURRENCY_BEFORE.search(before)
         code_after = _CURRENCY_AFTER.match(after)
-        currency = None
-        if sym:
-            currency = _CURRENCY_SYMBOLS.get(sym.group(1) or "") or (sym.group(2) or "").upper()
-        elif code_after:
-            word = (code_after.group(2) or "").lower()
-            currency = (code_after.group(1) or "").upper() or _CURRENCY_WORDS.get(word)
+        currency = _amount_currency(sym, code_after)
         rest = after[code_after.end() :] if code_after else after
         labelled = bool(_LABEL_BEFORE.search(before) or _LABEL_AFTER.match(rest))
         if not (currency or labelled):
             continue
         # The amount as written in the prompt, with its currency.
-        text = prompt[sym.start() if sym else m.start() : m.end()].strip()
-        if code_after:
-            text = prompt[m.start() : m.end() + code_after.end()].strip()
+        text = prompt[
+            sym.start() if sym else m.start() : m.end() + (code_after.end() if code_after else 0)
+        ].strip()
         if _PRICE_AFTER.match(rest) or _OTHER_UNIT_AFTER.match(rest):
             continue
         if not labelled and _price_named_before(prompt, m.start()):

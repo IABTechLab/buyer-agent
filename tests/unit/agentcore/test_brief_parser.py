@@ -96,6 +96,10 @@ class TestBudget:
             ("budget $100k, about $50 per day", 100_000),
             # Currency code or word after the amount.
             ("$250,000 USD budget", 250_000),
+            ("budget $50,000 USD", 50_000),
+            ("budget USD $50,000", 50_000),
+            ("budget US$50,000", 50_000),
+            ("budget $50k dollars", 50_000),
             ("250000 dollars budget", 250_000),
             ("Spend 300k on CTV in Q1 2027", 300_000),
             # Volumes and other amounts next to the budget.
@@ -117,6 +121,15 @@ class TestBudget:
             ("Plan a €250,000 CTV campaign", "Only USD budgets are supported"),
             ("budget of EUR 250k", "the request gives EUR 250k"),
             ("Plan a £80k push", "Only USD"),
+            # A currency code or prefix says which dollar "$" means.
+            ("budget $50,000 CAD", "the request gives $50,000 CAD"),
+            ("budget CAD $50,000", "the request gives CAD $50,000"),
+            ("budget C$50,000", "the request gives C$50,000"),
+            ("budget A$50k for Q1 2027", "the request gives A$50k"),
+            ("$50,000 EUR budget", "the request gives $50,000 EUR"),
+            # A code the symbol can't stand for, or two codes, is a conflict.
+            ("€50,000 USD budget", "Only USD"),
+            ("CAD $50,000 USD budget", "Only USD"),
             ("spend $50 per day for Q1", "rate ($50 per day) but no total budget"),
             ("$5k/week in Q1 2027", "rate ($5k/week)"),
             (
@@ -239,6 +252,7 @@ class TestRunCampaignPlanBudget:
         [
             ("budget 250.000 for Q1 2027", "Can't tell what amount"),
             ("Plan a €250,000 CTV campaign", "Only USD"),
+            ("budget $50,000 CAD for Q1 2027", "the request gives $50,000 CAD"),
             ("spend $50 per day for Q1", "no total budget"),
             ("$250K from 2027-02-30 to 2027-03-31", "doesn't exist"),
             ("$250K from 2027-03-01 to 2027-02-01", "ends before it starts"),
@@ -252,6 +266,29 @@ class TestRunCampaignPlanBudget:
         assert result["status"] == "validation_failed"
         assert reason in result["errors"][0]
         assert result["approval_required"] is True
+
+    @pytest.mark.parametrize(
+        "prompt", ["budget $50,000 USD for Q1 2027", "budget $50,000 for Q1 2027"]
+    )
+    def test_dollar_budget_in_usd_still_reaches_the_flow(self, prompt):
+        seen = {}
+
+        class FakeFlow:
+            def __init__(self, client):
+                self.state = None
+
+            def kickoff(self):
+                seen["brief"] = dict(self.state.campaign_brief)
+
+        with (
+            patch("ad_buyer.flows.deal_booking_flow.DealBookingFlow", FakeFlow),
+            patch.object(crew_tools, "date", wraps=date) as fake_date,
+        ):
+            fake_date.today.return_value = TODAY
+            result = run_campaign_plan(prompt)
+
+        assert seen["brief"]["budget"] == 50_000
+        assert result["total_budget"] == 50_000
 
     @pytest.mark.parametrize("budget", [0, -5, None, "abc"])
     def test_bad_pre_extracted_budget_is_not_replaced_with_100k(self, budget):
