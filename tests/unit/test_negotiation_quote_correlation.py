@@ -385,7 +385,16 @@ def negotiation_client():
     return client
 
 
-def _orchestrator(registry, deals_factory, bus, neg_client) -> MultiSellerOrchestrator:
+# Legacy post-agreement mode: re-quote at the agreed price and book the fresh
+# quote. The equality guard under test below lives on this path; the default
+# mode books the ORIGINAL quote id and the seller strikes the agreed price
+# (see test_orchestrator_negotiation.py).
+LEGACY_REQUOTE = NegotiationConfig(requote_after_agreement=True)
+
+
+def _orchestrator(
+    registry, deals_factory, bus, neg_client, config: NegotiationConfig | None = None
+) -> MultiSellerOrchestrator:
     return MultiSellerOrchestrator(
         registry_client=registry,
         deals_client_factory=deals_factory,
@@ -393,12 +402,20 @@ def _orchestrator(registry, deals_factory, bus, neg_client) -> MultiSellerOrches
         quote_normalizer=QuoteNormalizer(),
         quote_timeout=5.0,
         negotiation_client=neg_client,
-        negotiation_config=NegotiationConfig(),
+        negotiation_config=config or NegotiationConfig(),
     )
 
 
-async def _run(registry, deals_factory, bus, neg_client, *, max_cpm: float = CEILING):
-    orch = _orchestrator(registry, deals_factory, bus, neg_client)
+async def _run(
+    registry,
+    deals_factory,
+    bus,
+    neg_client,
+    *,
+    max_cpm: float = CEILING,
+    config: NegotiationConfig | None = None,
+):
+    orch = _orchestrator(registry, deals_factory, bus, neg_client, config=config)
     return await orch.orchestrate(
         inventory_requirements=InventoryRequirements(
             media_type="display", deal_types=["PD"], max_cpm=max_cpm
@@ -418,6 +435,8 @@ async def _run(registry, deals_factory, bus, neg_client, *, max_cpm: float = CEI
 
 
 class TestBookedPriceEqualsAgreedPrice:
+    """Legacy re-quote mode: the fresh quote must equal the agreed price."""
+
     @pytest.mark.asyncio
     async def test_requote_at_the_agreed_price_books(
         self, registry_client, deals_client_factory, event_bus, negotiation_client
@@ -430,7 +449,13 @@ class TestBookedPriceEqualsAgreedPrice:
         ]
         client.book_deal.return_value = _deal(quote_id="qt-negotiated", final_cpm=AGREED)
 
-        result = await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
+        result = await _run(
+            registry_client,
+            deals_client_factory,
+            event_bus,
+            negotiation_client,
+            config=LEGACY_REQUOTE,
+        )
 
         assert len(result.selection.booked_deals) == 1
         assert result.selection.booked_deals[0].pricing.final_cpm == AGREED
@@ -455,7 +480,13 @@ class TestBookedPriceEqualsAgreedPrice:
             _quote(quote_id="qt-negotiated", final_cpm=9.0),
         ]
 
-        result = await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
+        result = await _run(
+            registry_client,
+            deals_client_factory,
+            event_bus,
+            negotiation_client,
+            config=LEGACY_REQUOTE,
+        )
 
         assert result.selection.booked_deals == []
         client.book_deal.assert_not_awaited()
@@ -480,7 +511,13 @@ class TestBookedPriceEqualsAgreedPrice:
             _quote(quote_id="qt-negotiated", final_cpm=11.9),
         ]
 
-        result = await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
+        result = await _run(
+            registry_client,
+            deals_client_factory,
+            event_bus,
+            negotiation_client,
+            config=LEGACY_REQUOTE,
+        )
 
         # Under the ceiling, so the ceiling guard alone would NOT have caught it.
         assert 11.9 <= CEILING
@@ -503,7 +540,13 @@ class TestBookedPriceEqualsAgreedPrice:
             _quote(quote_id="qt-negotiated", final_cpm=11.9),
         ]
 
-        result = await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
+        result = await _run(
+            registry_client,
+            deals_client_factory,
+            event_bus,
+            negotiation_client,
+            config=LEGACY_REQUOTE,
+        )
 
         client.book_deal.assert_not_awaited()
         assert result.negotiations[0]["requoted_quote_id"] is None
@@ -531,7 +574,13 @@ class TestBookedPriceEqualsAgreedPrice:
             quote_id="qt-negotiated", final_cpm=RAGGED_ROUND_TRIPPED
         )
 
-        result = await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
+        result = await _run(
+            registry_client,
+            deals_client_factory,
+            event_bus,
+            negotiation_client,
+            config=LEGACY_REQUOTE,
+        )
 
         # The premise: a bit-exact float `!=` WOULD have refused this booking.
         assert RAGGED_AGREED != RAGGED_ROUND_TRIPPED
@@ -557,7 +606,13 @@ class TestBookedPriceEqualsAgreedPrice:
             _quote(quote_id="qt-negotiated", final_cpm=RAGGED_PLUS_ONE_MICRO),
         ]
 
-        result = await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
+        result = await _run(
+            registry_client,
+            deals_client_factory,
+            event_bus,
+            negotiation_client,
+            config=LEGACY_REQUOTE,
+        )
 
         # Under the ceiling, so the ceiling guard alone would NOT have caught it.
         assert RAGGED_PLUS_ONE_MICRO <= CEILING
@@ -583,7 +638,13 @@ class TestBookedPriceEqualsAgreedPrice:
             _quote(quote_id="qt-negotiated", final_cpm=AGREED + 0.001),
         ]
 
-        result = await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
+        result = await _run(
+            registry_client,
+            deals_client_factory,
+            event_bus,
+            negotiation_client,
+            config=LEGACY_REQUOTE,
+        )
 
         assert AGREED + 0.001 <= CEILING
         assert result.selection.booked_deals == []
@@ -610,7 +671,13 @@ class TestCeilingGuardStaysIndependent:
             _quote(quote_id="qt-negotiated", final_cpm=13.0),
         ]
 
-        result = await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
+        result = await _run(
+            registry_client,
+            deals_client_factory,
+            event_bus,
+            negotiation_client,
+            config=LEGACY_REQUOTE,
+        )
 
         assert result.selection.booked_deals == []
         client.book_deal.assert_not_awaited()
@@ -627,7 +694,13 @@ class TestCeilingGuardStaysIndependent:
             _quote(quote_id="qt-negotiated", final_cpm=None),
         ]
 
-        result = await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
+        result = await _run(
+            registry_client,
+            deals_client_factory,
+            event_bus,
+            negotiation_client,
+            config=LEGACY_REQUOTE,
+        )
 
         assert result.selection.booked_deals == []
         client.book_deal.assert_not_awaited()
@@ -642,15 +715,12 @@ class TestOrchestratorSendsTheQuoteIdItNegotiatedAbout:
         """Every session the orchestrator hands the client names the quote.
 
         The quote id must be the ORIGINAL above-ceiling quote the negotiation
-        is about, not the fresh re-quote (which does not exist yet when the
-        negotiation runs).
+        is about: it is the id the buyer books, and the seller resolves the
+        accepted negotiation from it at booking.
         """
         client = deals_client_factory(SELLER_URL)
-        client.request_quote.side_effect = [
-            _quote(quote_id=QUOTE_ID, final_cpm=15.0),
-            _quote(quote_id="qt-negotiated", final_cpm=AGREED),
-        ]
-        client.book_deal.return_value = _deal(quote_id="qt-negotiated", final_cpm=AGREED)
+        client.request_quote.return_value = _quote(quote_id=QUOTE_ID, final_cpm=15.0)
+        client.book_deal.return_value = _deal(quote_id=QUOTE_ID, final_cpm=AGREED)
 
         await _run(registry_client, deals_client_factory, event_bus, negotiation_client)
 
