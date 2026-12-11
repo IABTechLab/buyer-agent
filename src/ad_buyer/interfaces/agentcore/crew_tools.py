@@ -23,7 +23,7 @@ import logging
 import math
 import os
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,8 @@ _AMOUNT_RE = re.compile(
 # Below this a stated budget is almost certainly a misread amount ("$2.5
 # mil" in a form the parser doesn't know), so the buyer is asked.
 _MIN_BUDGET = 1_000
+# The REST CampaignBrief allows a name of up to 100 characters.
+_NAME_MAX = 100
 # Every active ISO 4217 currency code. USD is never assumed when one of the
 # others is next to the amount or written elsewhere in the brief.
 _ISO_4217 = frozenset(
@@ -279,6 +281,9 @@ _DOLLAR_ABBREVIATIONS = {
     "MX": "MXN",
 }
 _DOLLAR_ABBREVS = "|".join(sorted(_DOLLAR_ABBREVIATIONS, key=len, reverse=True))
+# Short forms that also count in lowercase, since none is an English word
+# ("hk dollars", "cdn funds"); "ca" and "can" are words, so they don't.
+_LOWERCASE_DOLLAR_ABBREVS = "hk|nz|sg|cdn|au|mx"
 # What a nationality qualifies: "Canadian dollars", "Canadian funds".
 _DOLLAR_WORD = r"(?:dollars?|funds)\b"
 # Short prefixes that can stand apart from the "$" ("C $50k", "NZ $50k").
@@ -299,13 +304,19 @@ _CURRENCY_AFTER = re.compile(
     # Canadian", "$50k (Canadian)", "$50k Canadian dollars", "$50k
     # Canadian." or "$50k Cdn.", but not "$250k Canadian sports campaign".
     r"(?:dollars?\s+\(?\s*(?P<n1>" + _NATION_WORDS + r")\b\s*\)?"
-    r"|\(\s*(?P<n2>" + _NATION_WORDS + r"|(?-i:" + _DOLLAR_ABBREVS + r"))"
+    r"|\(\s*(?P<n2>" + _NATION_WORDS + r"|(?-i:" + _NATION_ABBREVS + r"))"
     r"(?:\s+" + _DOLLAR_WORD + r")?\s*\)"
+    # A short form in brackets only with the dollar word: "$50k (HK dollars)",
+    # but "$250k (CA)" can be California.
+    r"|\(\s*(?P<n6>(?-i:" + _DOLLAR_ABBREVS + r")|" + _LOWERCASE_DOLLAR_ABBREVS + r")"
+    r"\s+" + _DOLLAR_WORD + r"\s*\)"
     r"|(?P<n3>"
     + _NATION_WORDS
     + r"|(?-i:"
     + _DOLLAR_ABBREVS
-    + r")|hk|nz|sg|cdn)[\s-]+"
+    + r")|"
+    + _LOWERCASE_DOLLAR_ABBREVS
+    + r")[\s-]+"
     + _DOLLAR_WORD
     + r"|(?P<n4>"
     + _NATION_WORDS
@@ -336,7 +347,9 @@ _NATION_DOLLAR = re.compile(
     + _DOLLAR_WORD
     + r"|\$)|(?:(?-i:\b(?:"
     + _DOLLAR_ABBREVS
-    + r"))|\b(?:hk|nz|sg|cdn))[\s-]+"
+    + r"))|\b(?:"
+    + _LOWERCASE_DOLLAR_ABBREVS
+    + r"))[\s-]+"
     + _DOLLAR_WORD
     + r"|(?-i:\b(?:"
     + _NATION_ABBREVS
@@ -352,6 +365,30 @@ _NAME_IN_BRIEF = re.compile(
     + r"|local\s+currenc(?:y|ies))\b",
     re.IGNORECASE,
 )
+# A nationality before a name that is also an everyday word: "Vietnamese
+# Dong", "Romanian lei", "South African Rand", "Japanese yen".
+_NATION_NAME = re.compile(
+    r"\b(?:vietnamese|romanian|moldovan|bulgarian|peruvian|south\s+african|(?:south\s+)?korean"
+    r"|japanese|british|egyptian|lebanese|syrian|sudanese|falkland|irish|maltese|cypriot)"
+    r"\s+(?:dong|lei|leu|leva|lev|soles|sol|rand|won|yen|pounds?|euros?|quid)\b",
+    re.IGNORECASE,
+)
+# A capitalised singular name is a brand or a person, not the currency, only
+# when it's part of a name ("Peso Pluma", "Sterling Bank") or "the/a <Name>
+# <noun>" ("the Rupee card", "a Lira guitar"). Nouns that go with a currency
+# ("the Peso equivalent", "Rupee budget") keep it the currency.
+_NAME_NEXT_WORD = re.compile(r"^[ \t]+([A-Za-z]+|&)")
+_ARTICLE_BEFORE = re.compile(r"\b(?:the|a|an)\s+$", re.IGNORECASE)
+_WORD_BEFORE = re.compile(r"([A-Za-z]+)[ \t]+$")
+# Words before a name that say it's the currency: "all Baht", "paid as Peso".
+_CURRENCY_CUES = frozenset(
+    "all as billed currency in into invoiced is local only paid settled to".split()
+)
+_CURRENCY_NOUNS = frozenset(
+    "amount amounts budget budgets conversion cost costs equivalent equivalents figure figures "
+    "invoice invoices only payment payments price prices pricing rate rates spend sum terms "
+    "total totals value values".split()
+)
 # "billed in pounds", "invoiced in try", "paid in local currency": a
 # currency named after "in", in any case.
 _IN_CURRENCY = re.compile(
@@ -360,6 +397,11 @@ _IN_CURRENCY = re.compile(
     re.IGNORECASE,
 )
 _IN_NAME = re.compile(r"\bin\s+(?P<what>" + _NAME_WORDS + r")\b", re.IGNORECASE)
+# "currency is the Rand", "Currency: Won": any name, even an everyday word.
+_CURRENCY_IS = re.compile(
+    r"\bcurrency\b(?:\s+(?:is|will\s+be))?(?:\s+the)?\s*[:=]?\s*(?P<what>" + _NAME_WORDS + r")\b",
+    re.IGNORECASE,
+)
 # "budget of", "spend:", "total", optionally with a currency in between.
 _LABEL_BEFORE = re.compile(
     r"\b(?:budget|spend|total)\s*(?:of|is|=|:)?\s*(?:\b"
@@ -407,6 +449,58 @@ _MONTH_NAME = "(" + "|".join([*_MONTHS, "sept", *(m[:3] for m in _MONTHS)]) + r"
 _MONTH_WITH_YEAR = re.compile(r"\b" + _MONTH_NAME + r"\s+(\d{4})\b", re.IGNORECASE)
 _MONTH_AFTER_PREP = re.compile(
     r"\b(?:in|during|for|throughout|across)\s+" + _MONTH_NAME + r"(?!\w)", re.IGNORECASE
+)
+# Day-and-month ranges: "Jan 5 to Feb 12", "January 5, 2027 to March 31,
+# 2027", "March 1-15", "5 Jan to 12 Feb", "1-15 March".
+_MONTH_ALT = "|".join([*_MONTHS, "sept", *(m[:3] for m in _MONTHS)])
+_DAY = r"(\d{1,2})(?:st|nd|rd|th)?\b"
+_YEAR = r"(?:,?\s*(\d{4})\b)?"
+_RANGE_TO = r"\s*(?:to|through|thru|until|till|-|–|—)\s*"
+_MONTH_DAY_RANGE = re.compile(
+    r"\b("
+    + _MONTH_ALT
+    + r")\.?\s+"
+    + _DAY
+    + _YEAR
+    + _RANGE_TO
+    + r"(?:("
+    + _MONTH_ALT
+    + r")\.?\s+)?"
+    + _DAY
+    + _YEAR,
+    re.IGNORECASE,
+)
+_DAY_MONTH_RANGE = re.compile(
+    r"\b"
+    + _DAY
+    + r"(?:\s+(?:of\s+)?("
+    + _MONTH_ALT
+    + r")\b\.?)?"
+    + _YEAR
+    + _RANGE_TO
+    + _DAY
+    + r"\s+(?:of\s+)?("
+    + _MONTH_ALT
+    + r")\b\.?"
+    + _YEAR,
+    re.IGNORECASE,
+)
+# "next 30 days", "the coming 6 weeks", "following 3 months".
+_RELATIVE_FLIGHT = re.compile(
+    r"\b(?:next|coming|following)\s+(\d{1,3})\s+(day|week|month)s?\b", re.IGNORECASE
+)
+# A date written in a form not read above ("launch Jan 5", "from 1/5/2027",
+# "starting 2027-02-01", "the next few weeks"): ask instead of planning the
+# default quarter, since the buyer did give a date.
+_MONTH_CAPITALISED = "|".join(
+    [*(m.capitalize() for m in _MONTHS), "Sept", *(m[:3].capitalize() for m in _MONTHS)]
+)
+_DATE_LIKE = re.compile(
+    r"(?-i:\b(?:" + _MONTH_CAPITALISED + r")\b\.?\s+\d{1,2}(?:st|nd|rd|th)?\b"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:" + _MONTH_CAPITALISED + r")\b)"
+    r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b(?:next|coming|following)\s+(?:few|couple(?:\s+of)?|several)\s+(?:days|weeks|months)\b",
+    re.IGNORECASE,
 )
 
 
@@ -476,7 +570,7 @@ def _amount_currency(sym: re.Match | None, code_after: re.Match | None) -> tuple
     if code_after and code_after.group("code"):
         codes.add(code_after.group("code").upper())
     nation = code_after and next(
-        (g for g in code_after.group("n1", "n2", "n3", "n4", "n5") if g), None
+        (g for g in code_after.group("n1", "n2", "n3", "n4", "n5", "n6") if g), None
     )
     if nation:
         nation = re.sub(r"\s+", " ", nation)
@@ -503,6 +597,40 @@ def _amount_currency(sym: re.Match | None, code_after: re.Match | None) -> tuple
     return code, explicit
 
 
+def _is_brand(prompt: str, m: re.Match) -> bool:
+    """Whether a currency name found in the brief is a brand, a person or a thing.
+
+    Only a capitalised singular name can be ("Rupees", "rupee" and "RUPEE"
+    are the currency), and only when it's part of a name ("Peso Pluma",
+    "Sterling Bank") or follows "the/a" with a noun after it that doesn't go
+    with a currency ("the Rupee card", but "the Peso equivalent"). Anything
+    else counts, so "Currency is Rupee", "in Mexican Peso", "paid as Peso",
+    "Rupee budget" and "all Baht" are the currency: when unsure, ask.
+    """
+    name = m.group(0)
+    if re.match(r"sterling[ \t]+silver\b", prompt[m.start() :], re.IGNORECASE):
+        return True  # the metal, not the pound
+    if not (name[0].isupper() and name[1:].islower()) or name.lower().endswith("s"):
+        return False
+    after = _NAME_NEXT_WORD.match(prompt[m.end() : m.end() + _BEFORE_WINDOW])
+    if not after:
+        return False  # "Currency is Rupee.", "in Mexican Peso"
+    before = prompt[max(0, m.start() - _BEFORE_WINDOW) : m.start()]
+    word_before = _WORD_BEFORE.search(before)
+    if word_before and (
+        word_before.group(1).lower() in _CURRENCY_CUES
+        or (
+            word_before.group(1)[0].isupper()
+            and word_before.group(1).lower() not in {"the", "a", "an"}
+        )
+    ):
+        return False  # "all Baht", "Indian Rupee Card": a cue, a nationality, or can't tell
+    next_word = after.group(1)
+    if next_word == "&" or (next_word[0].isupper() and next_word[1:].islower()):
+        return True  # "Peso Pluma", "Sterling Bank", "Shilling & Co"; not "Baht CTV"
+    return bool(_ARTICLE_BEFORE.search(before)) and next_word.lower() not in _CURRENCY_NOUNS
+
+
 def _other_currencies(prompt: str) -> list[str]:
     """Signs anywhere in the brief of a currency other than USD.
 
@@ -516,20 +644,9 @@ def _other_currencies(prompt: str) -> list[str]:
     """
     found = [c for c in _CODE_IN_BRIEF.findall(prompt) if c in _ISO_4217 - _CODE_WORDS - {"USD"}]
     for m in _NAME_IN_BRIEF.finditer(prompt):
-        # A capitalised singular name mid-sentence is a brand or a person
-        # ("the Rupee card", "Peso Pluma"). Plural, lowercase or capitals,
-        # in brackets, after a dash or colon, or at the start of a sentence,
-        # it's the currency ("Indian Rupees", "(Rupees)", "currency: Rupees").
-        name = m.group(0)
-        before = prompt[max(0, m.start() - 3) : m.start()]
-        if (
-            name.islower()
-            or name.isupper()
-            or name.lower().endswith("s")
-            or name.lower().startswith("local")
-            or re.search(r"(?:^|[.!?:;(\[\-–—]\s*)$", before)
-        ):
-            found.append(name)
+        if not _is_brand(prompt, m):
+            found.append(m.group(0))
+    found += [" ".join(m.group(0).split()) for m in _NATION_NAME.finditer(prompt)]
     for m in _IN_CURRENCY.finditer(prompt):
         what = m.group("what")
         if what.upper() in _ISO_4217 - {"USD"} or what.lower() in _CURRENCY_NAMES:
@@ -537,7 +654,7 @@ def _other_currencies(prompt: str) -> list[str]:
                 found.append(what)
         elif what.lower().startswith("local"):
             found.append(what)
-    for m in _IN_NAME.finditer(prompt):
+    for m in (*_IN_NAME.finditer(prompt), *_CURRENCY_IS.finditer(prompt)):
         if _CURRENCY_NAMES[m.group("what").lower()] != "USD":
             found.append(m.group("what"))
     found += [" ".join(m.group(0).split()) for m in _NATION_DOLLAR.finditer(prompt)]
@@ -699,6 +816,53 @@ def _upcoming(start: date, end: date, today: date, year_given: bool) -> tuple[da
     return max(start, today), end
 
 
+def _month_number(name: str) -> int:
+    return 1 + [m[:3] for m in _MONTHS].index(name.lower()[:3])
+
+
+def _day_range(
+    text: str, months: tuple[str, str | None], days: tuple[str, str], years: tuple, today: date
+) -> tuple[tuple[date, date] | None, str | None]:
+    """A day-and-month range as dates, filling in a missing month or year.
+
+    A range without a year is its next occurrence that hasn't ended, and one
+    that wraps the year end ("Dec 1 to Jan 15") ends the year after.
+    """
+    m1 = _month_number(months[0] or months[1])
+    m2 = _month_number(months[1] or months[0])
+    d1, d2 = int(days[0]), int(days[1])
+    y1, y2 = (int(y) if y else None for y in years)
+    wraps = (m2, d2) < (m1, d1)
+    if y1 is None and y2 is None:
+        y1 = today.year
+        y2 = y1 + wraps
+    elif y1 is None:
+        y1 = y2 - wraps
+    elif y2 is None:
+        y2 = y1 + wraps
+    try:
+        start, end = date(y1, m1, d1), date(y2, m2, d2)
+    except ValueError:
+        return None, f"The flight {text} has a date that doesn't exist. Give real dates."
+    if start > end:
+        return None, f"The flight {text} ends before it starts. Give the start date first."
+    try:
+        return _upcoming(start, end, today, any(years)), None
+    except ValueError:  # Feb 29 moved to a year without one
+        return None, f"The flight {text} has a date that doesn't exist. Give real dates."
+
+
+def _relative_flight(count: int, unit: str, today: date) -> tuple[date, date]:
+    """The next ``count`` days, weeks or months, starting today."""
+    if unit.lower() == "month":
+        month = today.month - 1 + count
+        year, month = today.year + month // 12, month % 12 + 1
+        day = min(today.day, calendar.monthrange(year, month)[1])
+        return today, date(year, month, day) - timedelta(days=1)
+    days = count * (7 if unit.lower() == "week" else 1)
+    return today, today + timedelta(days=days - 1)
+
+
 def _parse_flight(prompt: str, today: date) -> tuple[date, date] | None:
     """The flight stated in the prompt, or None (see ``_parse_flight_detail``)."""
     return _parse_flight_detail(prompt, today)[0]
@@ -707,12 +871,15 @@ def _parse_flight(prompt: str, today: date) -> tuple[date, date] | None:
 def _parse_flight_detail(prompt: str, today: date) -> tuple[tuple[date, date] | None, str | None]:
     """The flight stated in the prompt, or why it can't be used: ``(flight, error)``.
 
-    Understands an ISO date range ("2027-02-01 to 2027-03-31"), a quarter
-    with or without a year ("Q1 2027", "Q1'27", "Q3"), and a month with or
-    without a year ("March 2027", "in June"). Without a year, the next
-    quarter or month that hasn't ended is used. An ISO range with an
-    invalid date, or that ends before it starts, is refused with a reason
-    rather than replaced with a default. ``(None, None)``: no flight stated.
+    Understands an ISO date range ("2027-02-01 to 2027-03-31"), a range of
+    days and months ("Jan 5 to Feb 12", "January 5, 2027 to March 31, 2027",
+    "5 Jan to 12 Feb", "March 1-15"), the next days, weeks or months ("next
+    30 days"), a quarter with or without a year ("Q1 2027", "Q1'27", "Q3"),
+    and a month with or without a year ("March 2027", "in June"). Without a
+    year, the next period that hasn't ended is used. A range with an invalid
+    date, or that ends before it starts, is refused with a reason rather
+    than replaced with a default, and so is a date written in a form not
+    read here ("launch Jan 5"). ``(None, None)``: no flight stated.
     """
     m = _DATE_RANGE.search(prompt)
     if m:
@@ -729,6 +896,23 @@ def _parse_flight_detail(prompt: str, today: date) -> tuple[tuple[date, date] | 
             )
         return (start, end), None
 
+    for m in _MONTH_DAY_RANGE.finditer(prompt):
+        month1, day1, year1, month2, day2, year2 = m.groups()
+        if "may" in (month1, month2):
+            continue  # "this may 5 to 10 percent": the verb, not May
+        return _day_range(m.group(0), (month1, month2), (day1, day2), (year1, year2), today)
+    for m in _DAY_MONTH_RANGE.finditer(prompt):
+        day1, month1, year1, day2, month2, year2 = m.groups()
+        if "may" in (month1, month2):
+            continue
+        return _day_range(m.group(0), (month1, month2), (day1, day2), (year1, year2), today)
+
+    m = _RELATIVE_FLIGHT.search(prompt)
+    if m:
+        if int(m.group(1)) == 0:
+            return None, f'The flight "{m.group(0)}" has no days in it. Give a start and an end.'
+        return _relative_flight(int(m.group(1)), m.group(2), today), None
+
     m = _QUARTER.search(prompt)
     if m:
         q = int(m.group(1))
@@ -744,12 +928,18 @@ def _parse_flight_detail(prompt: str, today: date) -> tuple[tuple[date, date] | 
 
     m = _MONTH_WITH_YEAR.search(prompt) or _MONTH_AFTER_PREP.search(prompt)
     if m:
-        month = 1 + [name[:3] for name in _MONTHS].index(m.group(1).lower()[:3])
+        month = _month_number(m.group(1))
         year_text = m.group(2) if m.re is _MONTH_WITH_YEAR else None
         year = int(year_text) if year_text else today.year
         flight = _upcoming(date(year, month, 1), _month_end(year, month), today, bool(year_text))
         return flight, None
 
+    m = _DATE_LIKE.search(prompt)
+    if m:
+        return None, (
+            f'Can\'t read the flight dates from "{m.group(0)}". Give a start and an end, '
+            'for example "2027-01-05 to 2027-02-12" or "Jan 5 to Feb 12".'
+        )
     return None, None
 
 
@@ -772,7 +962,7 @@ def _validation_failed(
 ) -> dict[str, Any]:
     """A plan refused before the crews run, with the reason(s)."""
     return {
-        "campaign_name": brief.get("name") or prompt[:120],
+        "campaign_name": brief.get("name") or prompt[:_NAME_MAX],
         "total_budget": total_budget,
         "flight": flight,
         "status": "validation_failed",
@@ -830,7 +1020,7 @@ def _parse_brief_from_prompt(prompt: str, today: date | None = None) -> dict:
         audience = am.group(1).strip()
 
     brief: dict[str, Any] = {
-        "name": prompt[:120],
+        "name": prompt[:_NAME_MAX],
         "objectives": ["awareness", "consideration"],
         "budget": budget,
         "start_date": flight[0].isoformat() if flight else None,

@@ -270,6 +270,34 @@ class TestCurrencyNamesAndMultipliers:
             ("budget 50k - Rupees", "Rupees"),
             ("budget $50k, costs in local terms (Peso)", "Peso"),
             ("Pesos only. Budget 50,000", "Pesos"),
+            # A capitalised singular name that states the currency.
+            ("Budget $50k. Currency is Rupee.", "Rupee"),
+            ("budget $50k, currency Rupee", "Rupee"),
+            ("budget $50k; client wants it in Mexican Peso", "Peso"),
+            ("budget $50k, paid as Peso", "Peso"),
+            ("budget $50k, the Peso equivalent", "Peso"),
+            ("budget $50k in the local Peso", "Peso"),
+            ("budget $50k, Rupee budget for India", "Rupee"),
+            ("budget $50k for India, billed Rupee", "Rupee"),
+            ("budget $50k, converted to Rupee at spot", "Rupee"),
+            ("budget $50k, all Baht", "Baht"),
+            ("Plan a $50k, all Baht CTV campaign", "Baht"),
+            ("budget $50k, Indian Rupee Card spend", "Rupee"),
+            ("budget $50k, RUPEES", "RUPEES"),
+            ("budget $50k for the RUPEE card", "RUPEE"),  # capitals are the currency
+            ("budget $50k, paid as Peso Monthly", "Peso"),  # a cue first
+            ("budget $50k, Baht CTV buys", "Baht"),  # an acronym isn't a name
+            ("budget $50k, Peso deals in Mexico", "Peso"),  # no "the/a" before it
+            ("budget $50k for the Rupees campaign", "Rupees"),  # plural
+            ("budget $50k, the Mexican Peso Pluma tour", "Peso"),  # a nationality first
+            # A nationality or "currency" before a name that is also a word.
+            ("budget $50k, Vietnamese Dong", "Vietnamese Dong"),
+            ("budget $50k, South African Rand", "South African Rand"),
+            ("budget $50k, our currency is the Rand", "Rand"),
+            # Short forms with the dollar word, in brackets or lowercase.
+            ("budget $50k (SG dollars)", "$50k (SG dollars)"),
+            ("budget 50k au dollars", "50k au dollars"),
+            ("budget 50k mx dollars", "50k mx dollars"),
             # A symbol after the amount.
             ("budget 60k€", "60k€"),
             ("budget 50,000 £", "50,000 £"),
@@ -320,15 +348,24 @@ class TestCurrencyNamesAndMultipliers:
             "budget $250k for the Rupee card launch",
             "budget $250k for Peso Pluma concert ads",
             "budget $250k for the Lira guitar brand",
+            "budget $250k for Sterling Bank",
+            "budget $250k for Kwacha Capital",
+            "budget $250k for Shilling & Co",
+            "The Rupee card launch: budget $250k",
+            "budget $250k, Sterling silver jewelry",
             # Short forms and "funds" that don't qualify a dollar.
             "budget $250k targeting CA and NY",
             "budget $250k CA, NY and TX",
+            "budget $250k (CA)",
+            "budget $250k (HK)",
             "budget $250k, the HK team reviews creative",
             "budget $250k to raise funds for the charity",
             "budget $250k in US funds",
             # Names that are also everyday words, away from the amount.
             "budget $250k for a running shoe soles campaign",
             "budget $250k for Hawaiian lei festival ads",
+            "budget $250k, Dong Nai province",
+            "budget $250k for a ding dong doorbell brand",
             # "A $" is a sentence, "60k$" is not a prefix, "of$" is a word.
             "A $250k budget for Q1 2027",
             "budget 250k$ for Q1 2027",
@@ -401,6 +438,20 @@ class TestFlight:
             ("$1.5M push in June", "2027-06-01", "2027-06-30"),
             ("$20K market test in Sept.", "2027-09-01", "2027-09-30"),
             ("$10k during December", "2026-12-08", "2026-12-31"),
+            # Days and months.
+            ("$50K Jan 5 to Feb 12", "2027-01-05", "2027-02-12"),
+            ("$50K January 5, 2027 to March 31, 2027", "2027-01-05", "2027-03-31"),
+            ("$50K January 5 to March 31, 2027", "2027-01-05", "2027-03-31"),
+            ("$50K 5 Jan to 12 Feb", "2027-01-05", "2027-02-12"),
+            ("$50K 5th January to 12th February 2027", "2027-01-05", "2027-02-12"),
+            ("$50K March 1-15", "2027-03-01", "2027-03-15"),
+            ("$50K 1-15 March", "2027-03-01", "2027-03-15"),
+            ("$50K Dec 15 to Jan 15", "2026-12-15", "2027-01-15"),  # wraps the year
+            ("$50K Nov 1 to Nov 30", "2027-11-01", "2027-11-30"),  # Nov 2026 is over
+            # The next days, weeks or months, from today.
+            ("$50K next 30 days", "2026-12-08", "2027-01-06"),
+            ("$50K over the next 6 weeks", "2026-12-08", "2027-01-18"),
+            ("$50K for the next 3 months", "2026-12-08", "2027-03-07"),
         ],
     )
     def test_flight_is_read(self, prompt, start, end):
@@ -427,6 +478,42 @@ class TestFlight:
         assert brief["start_date"] is None
         assert brief["assumptions"] == []  # no default flight assumed
         assert "ends before it starts" in brief["parse_errors"][0]
+
+    @pytest.mark.parametrize(
+        "prompt,error",
+        [
+            ("$50K launch Jan 5", 'Can\'t read the flight dates from "Jan 5"'),
+            ("$50K kicking off 5 January", 'from "5 January"'),
+            ("$50K from 1/5/2027", 'from "1/5/2027"'),
+            ("$50K starting 2027-02-01", 'from "2027-02-01"'),
+            ("$50K over the next few weeks", 'from "next few weeks"'),
+            ("$50K next 0 days", "has no days in it"),
+            ("$50K Feb 30 to Mar 5", "doesn't exist"),
+            ("$50K Mar 31, 2027 to Feb 1, 2027", "ends before it starts"),
+        ],
+    )
+    def test_date_that_cant_be_read_is_asked_not_defaulted(self, prompt, error):
+        # A date was given, so "No flight dates in the request" would be false.
+        brief = _parse(prompt)
+        assert brief["start_date"] is None
+        assert brief["assumptions"] == []
+        assert error in brief["parse_errors"][0]
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            "$50K, this may 5 to 10 percent lift",
+            "$50K, 5 to 10 creatives",
+            "$50K, 3-5 placements per site",
+            "$50K, top 10 brands",
+            "$50K for 6 weeks",
+            "$50K, March Madness campaign",
+        ],
+    )
+    def test_numbers_that_arent_dates_keep_the_default(self, prompt):
+        brief = _parse(prompt)
+        assert brief["start_date"] == "2027-01-01"
+        assert "next full quarter" in brief["assumptions"][0]
 
     def test_invalid_iso_date_is_refused_not_a_crash(self):
         brief = _parse("$5K from 2027-02-30 to 2027-03-31")
@@ -627,3 +714,18 @@ class TestRunCampaignPlanBudget:
         assert result["total_budget"] == 250_000
         assert result["flight"] == "2027-01-01 to 2027-03-31"
         assert "next full quarter" in result["assumptions"][0]
+
+
+class TestCampaignName:
+    def test_name_fits_the_rest_brief(self):
+        # The REST CampaignBrief allows a name of up to 100 characters.
+        prompt = "Plan a CTV campaign for " + "sports fans " * 20 + "with $50K in Q1 2027"
+        assert len(_parse(prompt)["name"]) == 100
+
+    def test_refused_plan_name_fits_too(self):
+        prompt = "Plan a CTV campaign for " + "sports fans " * 20
+        with patch("ad_buyer.flows.deal_booking_flow.DealBookingFlow") as flow_cls:
+            result = run_campaign_plan(prompt)
+        flow_cls.assert_not_called()
+        assert result["status"] == "validation_failed"
+        assert len(result["campaign_name"]) == 100
