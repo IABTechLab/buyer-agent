@@ -178,3 +178,53 @@ async def test_chat_mobile_matches_a_sellers_mobile_app_product():
 
     assert URL_A in deals, "the mobile_app product wasn't resolved"
     assert deals[URL_A].request_quote.call_args.args[0].product_id == "prod-app"
+
+
+def _typed_product(product_id, *, inventory_type, deal_types):
+    product = _product(product_id, inventory_type=inventory_type, ad_formats=[inventory_type])
+    product.ext["deal_types"] = deal_types
+    return product
+
+
+@pytest.mark.asyncio
+class TestMediaTypeAndDealTypeChecksTogether:
+    """Both pre-quote checks run on the same resolved product (#162 media
+    type, #165 deal type): each refusal is reported, and a product that
+    passes both is quoted with both the catalog's media type and the
+    preferred deal type it is sold as."""
+
+    async def _quote(self, product, preferred):
+        orch, deals = _orchestrator({URL_A: [product]})
+        params = _params(product_id=product.id)
+        params.preferred_deal_types = preferred
+        [result] = await orch.request_quotes_parallel([_seller("a", URL_A)], params)
+        return result, deals
+
+    async def test_ctv_product_quoted_with_both(self):
+        result, deals = await self._quote(
+            _typed_product("prod-ctv", inventory_type="ctv", deal_types=["PG"]), ["PD", "PG"]
+        )
+        sent = deals[URL_A].request_quote.call_args.args[0]
+        assert (sent.media_type, sent.deal_type) == ("ctv", "PG")
+
+    async def test_linear_refused_on_media_type_even_when_the_deal_type_fits(self):
+        result, deals = await self._quote(
+            _typed_product("prod-nbc", inventory_type="linear_tv", deal_types=["PD"]), ["PD"]
+        )
+        assert result.error.startswith("media_type_not_supported")
+        assert URL_A not in deals or not deals[URL_A].request_quote.called
+
+    async def test_deal_type_refused_when_the_media_type_fits(self):
+        result, deals = await self._quote(
+            _typed_product("prod-d", inventory_type="display", deal_types=["PG"]), ["PD"]
+        )
+        assert result.error.startswith("deal_type_not_supported")
+        assert URL_A not in deals or not deals[URL_A].request_quote.called
+
+    async def test_linear_reason_wins_when_both_checks_fail(self):
+        # No deal type would make linear TV bookable on this path, so its
+        # refusal is the one reported.
+        result, deals = await self._quote(
+            _typed_product("prod-nbc", inventory_type="linear_tv", deal_types=["PG"]), ["PD"]
+        )
+        assert result.error.startswith("media_type_not_supported")

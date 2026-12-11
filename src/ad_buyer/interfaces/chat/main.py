@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from ...async_utils import run_async
 from ...config.settings import settings
-from ...flows.deal_booking_flow import build_default_orchestrator
+from ...flows.deal_booking_flow import _PRICING_MEDIA_TYPE_MAP, build_default_orchestrator
 from ...llm import build_llm
 from ...orchestration.multi_seller import (
     DealParams,
@@ -153,6 +153,14 @@ def _format_orchestration_result(result: Any) -> str:
         for failure in selection.failed_bookings:
             lines.append(f"  - {failure}")
 
+    # Why a seller gave no quote (e.g. a linear TV product refused, or an
+    # unresolvable product), so "nothing booked" always says why.
+    quote_errors = [r for r in (getattr(result, "quote_results", None) or []) if r.error]
+    if not selection.booked_deals and quote_errors:
+        lines.append("Seller errors:")
+        for r in quote_errors:
+            lines.append(f"  - {r.seller_id}: {r.error}")
+
     lines.append(
         f"(Sellers discovered: {len(result.discovered_sellers)}, "
         f"quotes ranked: {len(result.ranked_quotes)})"
@@ -160,13 +168,67 @@ def _format_orchestration_result(result: Any) -> str:
     return "\n".join(lines)
 
 
+_MEDIA_TYPE_HELP = (
+    "Media type: display (the default), video, mobile_app, native or ctv. Linear TV can't be "
+    "booked from chat (it needs daypart, CPP and GRP terms)."
+)
+
+# Chat media types and the shared pricing MediaType each is sent as. The
+# seller's catalog has the final say per product (see _product_media_type).
+_CHAT_MEDIA_TYPES: dict[str, str] = {
+    **{k: v for k, v in _PRICING_MEDIA_TYPE_MAP.items() if v != "linear_tv"},
+    "mobile_app": "digital",
+    "native": "digital",
+}
+_LINEAR_WORDS = frozenset({"linear", "linear_tv", "linear tv", "broadcast"})
+# Other words for a chat media type. An empty value (LLMs often send
+# ``""`` for "not given") means the default, display.
+_CHAT_MEDIA_ALIASES: dict[str, str] = {
+    "": "display",
+    "connected tv": "ctv",
+    "connected_tv": "ctv",
+    "ott": "ctv",
+}
+
+
+def _chat_media_type(media_type: str) -> tuple[str, str, str | None]:
+    """``(channel, wire_media_type, error)`` for a chat media type.
+
+    Discovery speaks inventory vocabulary ("display", "mobile"); quotes and
+    deals validate against the shared enum (digital | ctv | linear_tv).
+    Case and spaces don't matter, and an empty value means display. Linear
+    TV and anything unknown are refused with ``error`` rather than sent as
+    ``digital``.
+    """
+    channel = " ".join((media_type or "").strip().lower().split())
+    channel = _CHAT_MEDIA_ALIASES.get(channel, channel)
+    if channel in _LINEAR_WORDS:
+        return (
+            channel,
+            "",
+            (
+                "Linear TV can't be booked from chat: it needs daypart, CPP and GRP "
+                "terms that these tools don't collect."
+            ),
+        )
+    wire = _CHAT_MEDIA_TYPES.get(channel)
+    if wire is None:
+        return (
+            channel,
+            "",
+            (
+                f"Unsupported media type {media_type!r}. Use one of: display, video, "
+                "mobile_app, native or ctv."
+            ),
+        )
+    return channel, wire, None
+
+
 class RequestQuotesInput(BaseModel):
     """Input for requesting quotes across sellers (no money committed)."""
 
     product_id: str = Field(..., description="Product ID to request quotes for")
-    media_type: str = Field(
-        default="display", description="Media type: ctv, display, audio, native, mobile"
-    )
+    media_type: str = Field(default="display", description=_MEDIA_TYPE_HELP)
     deal_type: str = Field(default="PD", description="Deal type: PG, PD, or PA")
     impressions: int = Field(..., description="Desired impression volume")
     flight_start: str = Field(default="", description="Flight start date (YYYY-MM-DD)")
@@ -201,8 +263,11 @@ class RequestQuotesTool(BaseTool):
         flight_end: str = "",
         max_cpm: float = 0,
     ) -> str:
+        channel, wire_media_type, media_error = _chat_media_type(media_type)
+        if media_error:
+            return media_error
         requirements = InventoryRequirements(
-            media_type=media_type,
+            media_type=channel,
             deal_types=[deal_type],
             max_cpm=max_cpm if max_cpm > 0 else None,
         )
@@ -212,7 +277,8 @@ class RequestQuotesTool(BaseTool):
             impressions=impressions,
             flight_start=flight_start,
             flight_end=flight_end,
-            media_type=media_type,
+            media_type=wire_media_type,
+            channel=channel,
         )
 
         sellers = await self._orchestrator.discover_sellers(requirements)
@@ -244,9 +310,7 @@ class BookDealsInput(BaseModel):
     product_id: str = Field(..., description="Product ID to book")
     budget: float = Field(..., description="Budget ceiling for this booking (hard bound)")
     impressions: int = Field(..., description="Desired impression volume")
-    media_type: str = Field(
-        default="display", description="Media type: ctv, display, audio, native, mobile"
-    )
+    media_type: str = Field(default="display", description=_MEDIA_TYPE_HELP)
     deal_type: str = Field(default="PD", description="Deal type: PG, PD, or PA")
     flight_start: str = Field(default="", description="Flight start date (YYYY-MM-DD)")
     flight_end: str = Field(default="", description="Flight end date (YYYY-MM-DD)")
@@ -287,8 +351,11 @@ class BookDealsTool(BaseTool):
         max_cpm: float = 0,
         max_deals: int = 1,
     ) -> str:
+        channel, wire_media_type, media_error = _chat_media_type(media_type)
+        if media_error:
+            return media_error
         requirements = InventoryRequirements(
-            media_type=media_type,
+            media_type=channel,
             deal_types=[deal_type],
             max_cpm=max_cpm if max_cpm > 0 else None,
         )
@@ -299,7 +366,8 @@ class BookDealsTool(BaseTool):
             flight_start=flight_start,
             flight_end=flight_end,
             target_cpm=max_cpm if max_cpm > 0 else None,
-            media_type=media_type,
+            media_type=wire_media_type,
+            channel=channel,
         )
 
         result = await self._orchestrator.orchestrate(
