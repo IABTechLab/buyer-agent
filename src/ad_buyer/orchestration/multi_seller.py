@@ -399,6 +399,43 @@ def _choose_deal_type(
     )
 
 
+# The pricing MediaType a seller's product is sold as, from its catalog
+# ``ext.inventory_type`` (or declared ad_formats). Anything else is digital.
+_LINEAR_INVENTORY = frozenset({"linear_tv", "linear"})
+
+
+def _product_media_type(product: Any, deal_params: DealParams) -> tuple[str | None, str | None]:
+    """The wire media type to quote ``product`` with: ``(media_type, error)``.
+
+    The seller's own catalog decides, not the caller's default: a CTV
+    product is quoted as ``ctv`` and any other typed product as
+    ``digital``, whatever the caller sent. Linear TV is refused: it is
+    bought on daypart, CPP and GRP terms the buyer doesn't send, and
+    quoting it as a digital CPM deal books the wrong commercial terms.
+    Without a catalog entry (no catalog client), ``deal_params.media_type``
+    is used as before.
+    """
+    if product is None:
+        return deal_params.media_type, None
+    ext = getattr(product, "ext", None) or {}
+    inventory_type = str(ext.get("inventory_type") or "").strip().lower()
+    from ..clients.opendirect_client import _normalize_ad_format
+
+    formats = {_normalize_ad_format(str(f)) for f in ext.get("ad_formats") or []}
+    if inventory_type in _LINEAR_INVENTORY or (not inventory_type and formats & _LINEAR_INVENTORY):
+        product_id = getattr(product, "id", None) or deal_params.product_id
+        return None, (
+            f"media_type_not_supported: product {product_id!r} is linear TV, which needs "
+            "daypart, CPP and GRP terms this booking path doesn't send; book it with the "
+            "seller's linear TV terms instead"
+        )
+    if inventory_type == "ctv" or (not inventory_type and formats == {"ctv"}):
+        return "ctv", None
+    if inventory_type or formats:
+        return "digital", None
+    return deal_params.media_type, None
+
+
 @dataclass
 class SellerQuoteResult:
     """Result of requesting a quote from a single seller.
@@ -1274,17 +1311,25 @@ class MultiSellerOrchestrator:
                     )
                 product_id = resolved_id
 
+            # The seller's catalog says what the product is sold as: quote it
+            # with that media type, and never quote linear TV as digital CPM.
+            media_type, media_error = _product_media_type(resolved_product, deal_params)
             # The brief's deal-type preference, against what THIS seller's
             # product is sold as: never quote a type the product isn't sold as.
             deal_type, deal_type_error = _choose_deal_type(deal_params, resolved_product)
-            if deal_type is None:
-                logger.info("Skipping seller %s: %s", seller.agent_id, deal_type_error)
+            skip_error = None
+            if media_type is None:
+                skip_error = media_error
+            elif deal_type is None:
+                skip_error = deal_type_error
+            if skip_error is not None:
+                logger.info("Skipping seller %s: %s", seller.agent_id, skip_error)
                 return SellerQuoteResult(
                     seller_id=seller.agent_id,
                     seller_url=seller_url,
                     quote=None,
                     deal_type=deal_params.deal_type,
-                    error=deal_type_error,
+                    error=skip_error,
                 )
 
             try:
@@ -1297,7 +1342,7 @@ class MultiSellerOrchestrator:
                     flight_start=deal_params.flight_start,
                     flight_end=deal_params.flight_end,
                     target_cpm=deal_params.target_cpm,
-                    media_type=deal_params.media_type,
+                    media_type=media_type,
                     audience_plan=deal_params.audience_plan,
                 )
 
