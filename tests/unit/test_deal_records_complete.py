@@ -274,3 +274,268 @@ class TestCliFailureOutput:
 
     def test_no_reasons_still_says_unknown(self):
         assert "Booking failed: Unknown error" in self._output({"status": "failed"})
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: currency, one write, re-submitted deals, CLI held list
+# ---------------------------------------------------------------------------
+
+
+def _deal(deal_id="SELLER-DEAL-1", currency="USD") -> DealResponse:
+    return DealResponse(
+        deal_id=deal_id,
+        deal_type="PD",
+        status="active",
+        quote_id="qt-1",
+        product=ProductInfo(product_id="prod-ros", name="ROS"),
+        pricing=PricingInfo(base_cpm=8.0, final_cpm=6.8, currency=currency),
+        terms=TermsInfo(impressions=450_000, flight_start="2027-01-11", flight_end="2027-01-30"),
+    )
+
+
+class TestCurrencyIsRecorded:
+    def test_booked_row_keeps_the_sellers_currency(self, store):
+        flow = _held_flow(store)
+        orch = flow._orchestrator
+
+        async def orchestrate(inventory_requirements, deal_params, budget, max_deals=3):
+            return OrchestrationResult(
+                discovered_sellers=[],
+                quote_results=[],
+                ranked_quotes=[],
+                selection=DealSelection(
+                    booked_deals=[_deal(currency="EUR")],
+                    failed_bookings=[],
+                    total_spend=0.0,
+                    remaining_budget=0.0,
+                ),
+            )
+
+        orch.orchestrate.side_effect = orchestrate
+        flow.approve_all()
+
+        [row] = store.list_deals()
+        assert row["currency"] == "EUR"  # not the column's USD default
+
+    def test_currency_is_a_booking_term(self, store):
+        deal_id = store.save_deal(seller_url="", product_id="p1")
+        assert store.record_booking_terms(deal_id, currency="GBP")
+        assert store.get_deal(deal_id)["currency"] == "GBP"
+
+
+class TestTermsAndStatusInOneWrite:
+    def test_status_and_terms_written_together(self, store):
+        deal_id = store.save_deal(seller_url="", product_id="p1", status="awaiting_approval")
+        commits = []
+        store._conn = _CommitSpy(store._conn, commits)
+
+        assert store.update_deal_status(
+            deal_id, "booked", terms={"seller_deal_id": "D-1", "price": 6.8, "currency": None}
+        )
+        store._conn = store._conn.inner
+
+        row = store.get_deal(deal_id)
+        assert (row["status"], row["seller_deal_id"], row["price"]) == ("booked", "D-1", 6.8)
+        assert row["currency"] == "USD"  # None never blanks a field
+        assert len(commits) == 1  # one commit for terms + status (the history is separate)
+
+    def test_terms_kept_when_the_transition_is_refused(self, store):
+        deal_id = store.save_deal(seller_url="", product_id="p1", status="cancelled")
+        assert store.update_deal_status(deal_id, "booked", terms={"seller_deal_id": "D-1"}) is False
+        row = store.get_deal(deal_id)
+        assert (row["status"], row["seller_deal_id"]) == ("cancelled", "D-1")
+
+    def test_unknown_term_writes_nothing(self, store):
+        deal_id = store.save_deal(seller_url="", product_id="p1", status="awaiting_approval")
+        with pytest.raises(ValueError):
+            store.update_deal_status(deal_id, "booked", terms={"status": "x"})
+        assert store.get_deal(deal_id)["status"] == "awaiting_approval"
+
+    def test_flow_books_with_one_status_call(self, store):
+        flow = _held_flow(store)
+        calls = []
+        real = store.update_deal_status
+
+        def spy(deal_id, new_status, **kw):
+            calls.append((new_status, sorted((kw.get("terms") or {}).keys())))
+            return real(deal_id, new_status, **kw)
+
+        store.update_deal_status = spy
+        store.record_booking_terms = MagicMock(side_effect=AssertionError("separate write"))
+
+        flow.approve_all()
+
+        assert [c for c in calls if c[0] == "booked"] == [
+            (
+                "booked",
+                sorted(
+                    [
+                        "seller_url",
+                        "seller_deal_id",
+                        "seller_id",
+                        "deal_type",
+                        "price",
+                        "original_price",
+                        "currency",
+                        "impressions",
+                        "flight_start",
+                        "flight_end",
+                    ]
+                ),
+            )
+        ]
+
+    def test_a_store_without_terms_still_gets_status_updates(self):
+        class OldStore:
+            def __init__(self):
+                self.calls = []
+
+            def update_deal_status(self, deal_id, new_status, triggered_by="system"):
+                self.calls.append(new_status)
+                return True
+
+        flow = DealBookingFlow(client=MagicMock(), orchestrator=_orchestrator(), store=None)
+        old = OldStore()
+        flow._store = old
+        flow._persist_deal_status("d-1", "failed")
+        assert old.calls == ["failed"]
+
+
+class _CommitSpy:
+    """Wraps a sqlite3 connection and counts commit() calls."""
+
+    def __init__(self, inner, commits):
+        self.inner = inner
+        self._commits = commits
+
+    def commit(self):
+        self._commits.append(1)
+        return self.inner.commit()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+class TestResubmittedDealIsRecorded:
+    def test_deal_booked_on_resubmit_gets_the_sellers_terms(self, store):
+        flow = _held_flow(store)
+        orch = flow._orchestrator
+
+        async def hold(inventory_requirements, deal_params, budget, max_deals=3):
+            quote = QuoteResponse(
+                quote_id="qt-1",
+                status="available",
+                product=ProductInfo(product_id="prod-ros", name="ROS"),
+                pricing=PricingInfo(base_cpm=8.0, final_cpm=6.8),
+                terms=TermsInfo(impressions=450_000),
+            )
+            return OrchestrationResult(
+                discovered_sellers=[],
+                quote_results=[
+                    SellerQuoteResult(
+                        seller_id="seller-1",
+                        seller_url=SELLER_URL,
+                        quote=quote,
+                        deal_type="PD",
+                        error=None,
+                    )
+                ],
+                ranked_quotes=[],
+                selection=DealSelection(
+                    booked_deals=[],
+                    failed_bookings=[],
+                    total_spend=0.0,
+                    remaining_budget=0.0,
+                    pending_approvals=[
+                        {
+                            "quote_id": "qt-1",
+                            "approval_id": "apr-1",
+                            "seller_id": "publisher-own-id",  # the quote's seller_id
+                            "seller_url": SELLER_URL,
+                            "reserved_spend": 0.0,
+                            "message": "held",
+                            "booking_request": {"quote_id": "qt-1"},
+                        }
+                    ],
+                ),
+            )
+
+        orch.orchestrate.side_effect = hold
+        assert flow.approve_all()["status"] == "pending_seller_approval"
+        orch.resubmit_pending_booking.return_value = {
+            "quote_id": "qt-1",
+            "approval_id": "apr-1",
+            "status": "booked",
+            "deal": _deal(),
+        }
+
+        flow.resubmit_seller_approvals()
+
+        [row] = store.list_deals()
+        assert row["status"] == "booked"
+        assert row["seller_url"] == SELLER_URL
+        assert row["seller_deal_id"] == "SELLER-DEAL-1"
+        assert row["price"] == 6.8
+        # Same seller key as a directly booked line: the registry's id.
+        assert row["seller_id"] == "seller-1"
+        assert flow.state.booked_lines[0].seller_id == "seller-1"
+
+
+class TestCliListsHeldBookings:
+    """The #160 merge put the held list after ``_failure_reason``'s return,
+    where it never ran."""
+
+    def _output(self, result, booked_lines=None):
+        from rich.console import Console
+
+        from ad_buyer.interfaces.cli import main as cli
+
+        console = Console(record=True, width=200)
+        original = cli.console
+        cli.console = console
+        try:
+            cli._show_booking_result(result, booked_lines)
+        finally:
+            cli.console = original
+        return console.export_text()
+
+    def test_all_held(self):
+        out = self._output(
+            {
+                "status": "pending_seller_approval",
+                "pending_seller_approval": [
+                    {"product_id": "prod-1", "quote_id": "q-1", "approval_id": "apr-1"}
+                ],
+            }
+        )
+        assert "Waiting for seller approval" in out
+        assert "Pending seller approval (1)" in out
+        assert "prod-1 | quote q-1 | approval apr-1" in out
+        assert "Booking failed" not in out
+
+    def test_booked_table_then_held_list(self):
+        from datetime import UTC, datetime
+
+        from ad_buyer.models.flow_state import BookedLine
+
+        line = BookedLine(
+            deal_id="DEAL-9",
+            product_id="prod-2",
+            product_name="ROS",
+            channel="branding",
+            impressions=1_000,
+            cpm=5.0,
+            cost=5.0,
+            booking_status="booked",
+            booked_at=datetime.now(UTC),
+            seller_id="seller-1",
+        )
+        out = self._output(
+            {
+                "status": "success",
+                "booked": 1,
+                "pending_seller_approval": [{"product_id": "prod-1", "quote_id": "q-1"}],
+            },
+            [line],
+        )
+        assert out.index("DEAL-9") < out.index("Pending seller approval (1)")

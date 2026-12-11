@@ -535,10 +535,18 @@ class DealStore:
         "deal_type",
         "price",
         "original_price",
+        "currency",
         "impressions",
         "flight_start",
         "flight_end",
     )
+
+    def _booking_term_updates(self, terms: dict[str, Any]) -> dict[str, Any]:
+        """Validated, non-None booking terms to write."""
+        unknown = set(terms) - set(self._BOOKING_TERM_COLUMNS)
+        if unknown:
+            raise ValueError(f"Not a booking-term column: {sorted(unknown)}")
+        return {k: v for k, v in terms.items() if v is not None}
 
     def record_booking_terms(self, deal_id: str, **terms: Any) -> bool:
         """Fill in a deal row with the seller-confirmed booking terms.
@@ -554,10 +562,7 @@ class DealStore:
         Raises:
             ValueError: On a column outside ``_BOOKING_TERM_COLUMNS``.
         """
-        unknown = set(terms) - set(self._BOOKING_TERM_COLUMNS)
-        if unknown:
-            raise ValueError(f"Not a booking-term column: {sorted(unknown)}")
-        updates = {k: v for k, v in terms.items() if v is not None}
+        updates = self._booking_term_updates(terms)
         if not updates:
             return False
         assignments = ", ".join(f"{col} = ?" for col in updates)
@@ -576,8 +581,15 @@ class DealStore:
         *,
         triggered_by: str = "system",
         notes: str = "",
+        terms: dict[str, Any] | None = None,
     ) -> bool:
         """Update a deal's status and log the transition.
+
+        ``terms`` (booking-term columns, as for :meth:`record_booking_terms`)
+        are written in the same commit as the status, so a crash can't leave
+        a row with booked terms and the old status. They are written even
+        when the state machine refuses the transition: they are what the
+        seller confirmed.
 
         When both the current status and new_status are valid
         BuyerDealStatus values, the state machine enforces that only
@@ -597,6 +609,7 @@ class DealStore:
             machine.
         """
         now = _now_iso()
+        term_updates = self._booking_term_updates(terms or {})
 
         with self._lock:
             # Get current status
@@ -604,6 +617,19 @@ class DealStore:
             row = cursor.fetchone()
             if row is None:
                 return False
+
+            def _write(status: str | None) -> None:
+                columns = dict(term_updates)
+                if status is not None:
+                    columns["status"] = status
+                if not columns:
+                    return
+                assignments = ", ".join(f"{col} = ?" for col in columns)
+                self._conn.execute(
+                    f"UPDATE deals SET {assignments}, updated_at = ? WHERE id = ?",
+                    [*columns.values(), now, deal_id],
+                )
+                self._conn.commit()
 
             old_status = row["status"]
 
@@ -620,17 +646,14 @@ class DealStore:
                         old_status,
                         new_status,
                     )
+                    _write(None)
                     return False
             except ValueError:
                 # One or both statuses are not BuyerDealStatus members;
                 # skip validation for backward compatibility.
                 pass
 
-            self._conn.execute(
-                "UPDATE deals SET status = ?, updated_at = ? WHERE id = ?",
-                (new_status, now, deal_id),
-            )
-            self._conn.commit()
+            _write(new_status)
 
         # Record the transition (outside lock to avoid deadlock with
         # record_status_transition's own lock acquisition)
