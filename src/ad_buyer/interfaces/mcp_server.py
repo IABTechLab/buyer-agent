@@ -1178,10 +1178,13 @@ async def book_deals(
       operator (quote_id, approval_id, seller, final_cpm, cost); no deal ID
       yet. Repeat the call with the same idempotency_key (returned here if
       you didn't pass one) to re-submit them once the seller approves.
+    - unconfirmed: bookings whose answer never came back (the seller may
+      have booked). Repeat the call with the same idempotency_key to
+      confirm them with the original request; they are never re-quoted.
     - failed: quotes that were not booked, with the reason
-    - committed_cost (sum of final CPM x impressions), held_cost (the same
-      for held bookings), budget, max_cpm_applied (the ceiling actually
-      used), notes
+    - committed_cost (sum of final CPM x impressions), held_cost and
+      unconfirmed_cost (the same for held and unconfirmed bookings), budget,
+      max_cpm_applied (the ceiling actually used), notes
     - total_spend, remaining_budget, sellers, quote_errors
     - replayed / resubmitted: on a repeat with the same idempotency_key
     """

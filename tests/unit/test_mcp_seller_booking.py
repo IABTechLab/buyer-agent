@@ -683,6 +683,118 @@ class TestHeldBookings:
         assert again["booked"][0]["deal_id"] == "SELLER-DEAL-1"
 
 
+def _unconfirmed(orchestrator):
+    """The booking went out but no answer came back (#168)."""
+    selection = orchestrator.orchestrate.return_value.selection
+    selection.booked_deals = []
+    selection.unconfirmed_bookings = [
+        {
+            "quote_id": "qt-1",
+            "seller_id": "publisher-own-id",
+            "seller_url": SELLER,
+            "idempotency_key": "seller-key-1",
+            "booking_request": {"quote_id": "qt-1"},
+            "reserved_spend": 0.0,
+            "error": "timeout",
+        }
+    ]
+
+
+class TestUnconfirmedBookings:
+    """An unanswered booking may have been booked: it is reported, and a
+    repeat confirms it with the original request and key, never re-quotes."""
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_booking_is_reported_not_over_budget(self, orchestrator, store):
+        _unconfirmed(orchestrator)
+        out = await _book(idempotency_key="u-1")
+        assert out["booked"] == [] and out["pending_seller_approval"] == []
+        [entry] = out["unconfirmed"]
+        assert entry["quote_id"] == "qt-1"
+        assert entry["seller_id"] == "seller-1"
+        assert out["unconfirmed_cost"] == 3400.0
+        assert "notes" not in out  # not reported as over budget
+
+    @pytest.mark.asyncio
+    async def test_a_low_budget_does_not_call_it_over_budget(self, orchestrator, store):
+        # The seller may have booked it: "not booked, over budget" would be wrong.
+        _unconfirmed(orchestrator)
+        out = await _book(budget=50, idempotency_key="u-low")
+        assert out["unconfirmed"] and "notes" not in out
+
+    @pytest.mark.asyncio
+    async def test_repeat_confirms_with_the_original_key(self, orchestrator, store):
+        _unconfirmed(orchestrator)
+        await _book(idempotency_key="u-2")
+        orchestrator.confirm_unconfirmed_booking.return_value = {
+            "quote_id": "qt-1",
+            "status": "booked",
+            "deal": _deal(),
+        }
+        out = await _book(idempotency_key="u-2")
+
+        assert orchestrator.orchestrate.call_count == 1  # never re-quoted
+        [entry] = [c.args[0] for c in orchestrator.confirm_unconfirmed_booking.call_args_list]
+        assert entry["idempotency_key"] == "seller-key-1"
+        assert entry["booking_request"] == {"quote_id": "qt-1"}
+        assert out["unconfirmed"] == []
+        [booked] = out["booked"]
+        assert booked["seller_id"] == "seller-1"
+        assert store.get_deal(booked["local_record_id"])["seller_deal_id"] == "SELLER-DEAL-1"
+
+        await _book(idempotency_key="u-2")  # settled: plain replay
+        assert orchestrator.confirm_unconfirmed_booking.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_still_unknown_stays_unconfirmed(self, orchestrator, store):
+        _unconfirmed(orchestrator)
+        await _book(idempotency_key="u-3")
+        orchestrator.confirm_unconfirmed_booking.return_value = {
+            "quote_id": "qt-1",
+            "status": "unknown",
+            "error": "timeout again",
+        }
+        out = await _book(idempotency_key="u-3")
+        [entry] = out["unconfirmed"]
+        assert entry["last_error"] == "timeout again"
+        assert out["booked"] == []
+
+    @pytest.mark.asyncio
+    async def test_held_on_confirm_moves_to_pending_approval(self, orchestrator, store):
+        _unconfirmed(orchestrator)
+        await _book(idempotency_key="u-4")
+        orchestrator.confirm_unconfirmed_booking.return_value = {
+            "quote_id": "qt-1",
+            "status": "held",
+            "approval_id": "apr-9",
+            "booking_request": {"quote_id": "qt-1"},
+        }
+        out = await _book(idempotency_key="u-4")
+        assert out["unconfirmed"] == []
+        [held] = out["pending_seller_approval"]
+        assert held["approval_id"] == "apr-9"
+        assert "idempotency_key" not in held
+
+    @pytest.mark.asyncio
+    async def test_not_booked_moves_to_failed(self, orchestrator, store):
+        _unconfirmed(orchestrator)
+        await _book(idempotency_key="u-5")
+        orchestrator.confirm_unconfirmed_booking.return_value = {
+            "quote_id": "qt-1",
+            "status": "not_booked",
+            "error_code": "quote_not_found",
+        }
+        out = await _book(idempotency_key="u-5")
+        assert out["unconfirmed"] == []
+        assert out["failed"][-1]["quote_id"] == "qt-1"
+
+    @pytest.mark.asyncio
+    async def test_without_a_key_a_key_is_returned(self, orchestrator, store):
+        _unconfirmed(orchestrator)
+        out = await _book()
+        assert out["idempotency_key"].startswith("auto-")
+
+
 class TestKeyLocksArePruned:
     @pytest.mark.asyncio
     async def test_no_lock_left_after_calls(self, orchestrator, store):

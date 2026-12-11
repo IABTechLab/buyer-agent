@@ -230,6 +230,12 @@ async def book_deals(
         _held_entry(entry, by_quote.get(entry.get("quote_id") or ""), params.impressions)
         for entry in (getattr(result.selection, "pending_approvals", None) or [])
     ]
+    # No answer came back for these: the seller may have booked. Kept with
+    # the request and its idempotency key, so a repeat confirms them.
+    unconfirmed = [
+        _held_entry(entry, by_quote.get(entry.get("quote_id") or ""), params.impressions)
+        for entry in (getattr(result.selection, "unconfirmed_bookings", None) or [])
+    ]
     over_budget = [
         r.quote
         for r in result.quote_results
@@ -238,7 +244,7 @@ async def book_deals(
         and r.quote.pricing.final_cpm > requirements.max_cpm
     ]
     notes = []
-    if not booked and not held and over_budget:
+    if not booked and not held and not unconfirmed and over_budget:
         notes.append(
             f"{len(over_budget)} quote(s) were above ${requirements.max_cpm:.2f} CPM, the most "
             f"{params.impressions:,} impressions x {max_deals} deal(s) can cost within the "
@@ -247,8 +253,10 @@ async def book_deals(
     return {
         "booked": booked,
         "pending_seller_approval": held,
+        "unconfirmed": unconfirmed,
         "committed_cost": _total_cost(booked),
         "held_cost": _total_cost(held),
+        "unconfirmed_cost": _total_cost(unconfirmed),
         "budget": budget,
         "max_cpm_applied": round(requirements.max_cpm, 4),
         **({"notes": notes} if notes else {}),
@@ -285,11 +293,11 @@ def _booked_entry(
 
 
 def _held_entry(entry: dict[str, Any], origin: Any, impressions: int) -> dict[str, Any]:
-    """A booking the seller holds for its operator (HTTP 202), as the tool reports it.
+    """A held (HTTP 202) or unconfirmed (no answer) booking, as the tool reports it.
 
-    Keeps what a re-submit needs (``seller_url``, the held ``booking_request``
-    and, once set, its ``resubmit_idempotency_key``): the seller's approval
-    covers exactly that request, so it is re-posted rather than re-quoted.
+    Keeps what a re-submit or confirmation needs (``seller_url``, the
+    ``booking_request`` and its idempotency key): the same request is
+    re-posted, never re-quoted.
     """
     quote = origin.quote if origin is not None else None
     cpm = quote.pricing.final_cpm if quote is not None else None
@@ -311,7 +319,13 @@ def _total_cost(lines: list[dict[str, Any]]) -> float:
 async def resubmit_held(
     orchestrator: MultiSellerOrchestrator, prior: dict[str, Any], *, store: Any
 ) -> dict[str, Any]:
-    """Re-submit the bookings a seller held in ``prior`` (a book_deals result).
+    """Re-submit held bookings and confirm unconfirmed ones in ``prior``.
+
+    Unconfirmed bookings (no answer came back) are confirmed first, by
+    re-posting the request under its original idempotency key: ``booked``
+    moves to ``booked``, ``held`` to ``pending_seller_approval``,
+    ``not_booked`` (the quote is gone, no deal exists) to ``failed``; the
+    rest stay unconfirmed. Nothing is re-quoted.
 
     Each held request is re-posted as it was held (same quote, same key on
     every re-submit), so a seller that has approved it issues the deal and
@@ -323,7 +337,49 @@ async def resubmit_held(
     booked = list(prior.get("booked") or [])
     failed = list(prior.get("failed") or [])
     still_held: list[dict[str, Any]] = []
+    still_unconfirmed: list[dict[str, Any]] = []
+    newly_held: list[dict[str, Any]] = []
     outcomes: list[dict[str, Any]] = []
+    for entry in prior.get("unconfirmed") or []:
+        entry = dict(entry)
+        try:
+            outcome = await orchestrator.confirm_unconfirmed_booking(entry)
+        except Exception as exc:  # best effort: keep it unconfirmed, report why
+            logger.exception("Confirming booking %s failed", entry.get("quote_id"))
+            outcome = {"quote_id": entry.get("quote_id"), "status": "error", "error": str(exc)}
+        status = outcome.get("status")
+        outcomes.append({"confirm": True, **{k: v for k, v in outcome.items() if k != "deal"}})
+        if status == "booked":
+            booked.append(
+                _booked_entry(
+                    outcome["deal"], entry.get("seller_url"), entry.get("seller_id"), store
+                )
+            )
+        elif status == "held":
+            held_entry = {
+                k: v
+                for k, v in entry.items()
+                if k not in ("idempotency_key", "error", "last_error")
+            }
+            held_entry.update(
+                approval_id=outcome.get("approval_id", ""),
+                message=outcome.get("message", ""),
+                booking_request=outcome.get("booking_request") or entry.get("booking_request"),
+            )
+            newly_held.append(held_entry)
+        elif status == "not_booked":
+            failed.append(
+                {
+                    "quote_id": entry.get("quote_id"),
+                    "seller_id": entry.get("seller_id"),
+                    "error": "the seller has no deal for this booking (quote gone); "
+                    "book again without this idempotency_key to re-quote",
+                    "error_code": outcome.get("error_code"),
+                }
+            )
+        else:
+            entry["last_error"] = outcome.get("error") or outcome.get("error_code") or status
+            still_unconfirmed.append(entry)
     for entry in prior.get("pending_seller_approval") or []:
         entry = dict(entry)
         try:
@@ -354,12 +410,15 @@ async def resubmit_held(
             if status != "pending":
                 entry["last_error"] = outcome.get("error") or outcome.get("error_code") or status
             still_held.append(entry)
+    still_held.extend(newly_held)
     return {
         **prior,
         "booked": booked,
         "pending_seller_approval": still_held,
+        "unconfirmed": still_unconfirmed,
         "committed_cost": _total_cost(booked),
         "held_cost": _total_cost(still_held),
+        "unconfirmed_cost": _total_cost(still_unconfirmed),
         "failed": failed,
         "resubmitted": outcomes,
     }
@@ -397,7 +456,14 @@ def _remember(key: str, fingerprint: str, result: dict[str, Any]) -> None:
 
 
 def _has_commitments(result: dict[str, Any]) -> bool:
-    return bool(result.get("booked") or result.get("pending_seller_approval"))
+    return bool(
+        result.get("booked") or result.get("pending_seller_approval") or result.get("unconfirmed")
+    )
+
+
+def _has_open_bookings(result: dict[str, Any]) -> bool:
+    """Held or unconfirmed bookings a repeat should follow up, not re-quote."""
+    return bool(result.get("pending_seller_approval") or result.get("unconfirmed"))
 
 
 async def book_once(
@@ -415,15 +481,16 @@ async def book_once(
     retrying it tries again.
 
     When the remembered result has bookings a seller is holding for
-    approval, a repeat runs ``resume`` on it (re-submitting those held
+    approval, or bookings whose outcome is unknown (no answer came back),
+    a repeat runs ``resume`` on it (re-submitting or confirming those
     requests) instead of booking again, and remembers what that returns.
-    Without a key, ``book`` always runs; if the seller holds a booking, a
-    key is generated and returned (``idempotency_key``) so the caller can
-    re-submit it later.
+    Without a key, ``book`` always runs; if a booking is held or
+    unconfirmed, a key is generated and returned (``idempotency_key``) so
+    the caller can follow it up later.
     """
     if not idempotency_key:
         result = await book()
-        if result.get("pending_seller_approval") and resume is not None:
+        if _has_open_bookings(result) and resume is not None:
             key = f"auto-{uuid.uuid4().hex}"
             result = {**result, "idempotency_key": key}
             _remember(key, fingerprint, result)
@@ -443,7 +510,7 @@ async def book_once(
                         "different booking"
                     )
                 result = prior[2]
-                if result.get("pending_seller_approval") and resume is not None:
+                if _has_open_bookings(result) and resume is not None:
                     result = await resume(result)
                     _remember(idempotency_key, fingerprint, result)
                 return {**result, "replayed": True}
