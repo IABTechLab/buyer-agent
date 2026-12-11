@@ -1608,3 +1608,140 @@ class TestCrewAI110FlowStateRegression:
             from ad_buyer.models.flow_state import BookingState
 
             flow.state = BookingState(campaign_brief={"name": "should_fail"})
+
+
+class TestBriefDealTypePreference:
+    """A brief can ask for a deal type (e.g. PG for display).
+
+    Without one, branding/performance lines were always quoted as PD: a buyer
+    had no way to buy display as programmatic guaranteed.
+    """
+
+    def _approve(self, flow, channel="branding"):
+        rec = _make_recommendation("prod_a", channel, 500000, 15.0)
+        rec.status = "pending_approval"
+        flow.state.pending_approvals = [rec]
+        flow.state.execution_status = ExecutionStatus.AWAITING_APPROVAL
+        return flow.approve_recommendations(["prod_a"])
+
+    def _deal_type(self, mock_orchestrator):
+        kwargs = mock_orchestrator.orchestrate.call_args.kwargs
+        return kwargs["deal_params"].deal_type, kwargs["inventory_requirements"].deal_types
+
+    @pytest.mark.parametrize("channel", ["branding", "performance", "mobile_app", "ctv"])
+    def test_no_preference_keeps_channel_defaults(self, flow, mock_orchestrator, channel):
+        self._approve(flow, channel)
+        expected = "PG" if channel == "ctv" else "PD"
+        assert self._deal_type(mock_orchestrator)[0] == expected
+
+    @pytest.mark.parametrize(
+        "brief_update",
+        [
+            {"deal_types": ["PG"]},
+            {"deal_types": ["pg", "PD"]},
+            {"deal_types": "PG"},
+            {"kpis": {"deal_types": ["PG"]}},
+            {"kpis": {"deal_type": "PG"}},
+        ],
+    )
+    def test_pg_preference_books_display_as_pg(self, flow, mock_orchestrator, brief_update):
+        flow.state.campaign_brief = {**flow.state.campaign_brief, **brief_update}
+
+        self._approve(flow, "branding")
+
+        deal_type, deal_types = self._deal_type(mock_orchestrator)
+        assert deal_type == "PG"
+        assert deal_types[0] == "PG"
+
+    def test_explicit_none_keeps_defaults(self, flow, mock_orchestrator):
+        # REST model_dump() sends deal_types=None when the field is omitted.
+        flow.state.campaign_brief = {**flow.state.campaign_brief, "deal_types": None}
+        self._approve(flow, "branding")
+        assert self._deal_type(mock_orchestrator)[0] == "PD"
+
+    def test_preference_reaches_the_orchestrator_in_order(self, flow, mock_orchestrator):
+        # The orchestrator picks per seller from this list (most preferred
+        # first), against what each seller's product is sold as.
+        flow.state.campaign_brief = {**flow.state.campaign_brief, "deal_types": ["pg", "PD"]}
+        self._approve(flow, "branding")
+        params = mock_orchestrator.orchestrate.call_args.kwargs["deal_params"]
+        assert params.preferred_deal_types == ["PG", "PD"]
+
+    def test_no_preference_sends_none(self, flow, mock_orchestrator):
+        self._approve(flow, "branding")
+        params = mock_orchestrator.orchestrate.call_args.kwargs["deal_params"]
+        assert params.preferred_deal_types is None
+
+    def test_null_kpis_deal_types_does_not_hide_deal_type(self, flow, mock_orchestrator):
+        flow.state.campaign_brief = {
+            **flow.state.campaign_brief,
+            "kpis": {"deal_types": None, "deal_type": "PG"},
+        }
+        self._approve(flow, "branding")
+        assert self._deal_type(mock_orchestrator)[0] == "PG"
+
+    def test_unsupported_deal_type_fails_the_line_with_the_reason(self, flow, mock_orchestrator):
+        from ad_buyer.orchestration.multi_seller import SellerQuoteResult
+
+        async def _skipped(inventory_requirements, deal_params, budget, max_deals=3):
+            return OrchestrationResult(
+                discovered_sellers=[MagicMock(agent_id="seller-1")],
+                quote_results=[
+                    SellerQuoteResult(
+                        seller_id="seller-1",
+                        seller_url="http://seller-1",
+                        quote=None,
+                        deal_type="PG",
+                        error="deal_type_not_supported: product 'p' is sold as PD, PA; "
+                        "the brief asks for PG",
+                    )
+                ],
+                ranked_quotes=[],
+                selection=DealSelection(
+                    booked_deals=[], failed_bookings=[], total_spend=0.0, remaining_budget=budget
+                ),
+            )
+
+        mock_orchestrator.orchestrate.side_effect = _skipped
+        flow.state.campaign_brief = {**flow.state.campaign_brief, "deal_types": ["PG"]}
+
+        result = self._approve(flow, "branding")
+
+        assert result["booked"] == 0
+        assert "deal_type_not_supported" in str(result["failed"])
+        assert "deal_type_not_supported" in flow.state.errors[-1]
+
+    @pytest.mark.parametrize("bad", [["XX"], ["PG", "guaranteed"], [3]])
+    def test_invalid_preference_fails_validation(self, flow, valid_campaign_brief, bad):
+        flow.state.campaign_brief = {**valid_campaign_brief, "deal_types": bad}
+
+        result = flow.receive_campaign_brief()
+
+        assert result["status"] == "failed"
+        assert flow.state.execution_status == ExecutionStatus.VALIDATION_FAILED
+        assert "Invalid deal_types" in flow.state.errors[0]
+
+
+class TestRestBriefDealTypes:
+    def test_field_is_optional_and_validated(self):
+        from pydantic import ValidationError
+
+        from ad_buyer.interfaces.api.main import CampaignBrief
+
+        base = {
+            "name": "c",
+            "objectives": ["awareness"],
+            "budget": 1000,
+            "start_date": "2027-01-10",
+            "end_date": "2027-01-31",
+            "target_audience": {},
+        }
+        assert CampaignBrief(**base).deal_types is None
+        assert CampaignBrief(**base, deal_types=["PG"]).model_dump()["deal_types"] == ["PG"]
+        with pytest.raises(ValidationError):
+            CampaignBrief(**base, deal_types=["guaranteed"])
+        # Same input the flow accepts: any case, a single string, duplicates.
+        assert CampaignBrief(**base, deal_types=["pg", " pd "]).deal_types == ["PG", "PD"]
+        assert CampaignBrief(**base, deal_types="pg").deal_types == ["PG"]
+        assert CampaignBrief(**base, deal_types=["PG", "pg"]).deal_types == ["PG"]
+        assert CampaignBrief(**base, deal_types=[]).deal_types == []
