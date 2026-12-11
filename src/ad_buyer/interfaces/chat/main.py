@@ -151,10 +151,11 @@ def _format_orchestration_result(result: Any) -> str:
     if pending:
         lines.append(f"Pending seller approval ({len(pending)}):")
         for entry in pending:
+            reserved = entry.get("reserved_spend") or 0.0
             lines.append(
                 f"  - quote {entry.get('quote_id')} | seller {entry.get('seller_id')} | "
-                f"approval {entry.get('approval_id') or 'n/a'}: the seller's operator must "
-                "approve before a Deal ID is issued"
+                f"approval {entry.get('approval_id') or 'n/a'} | reserves ${reserved:,.2f} "
+                "of the budget: the seller's operator must approve before a Deal ID is issued"
             )
 
     if selection.failed_bookings:

@@ -452,3 +452,218 @@ class TestChatShowsOpenVolume:
         )
         assert "500,000 impressions" in text
         assert "not capped" not in text
+
+
+# ---------------------------------------------------------------------------
+# A booking the seller holds for approval reserves what it will cost
+# ---------------------------------------------------------------------------
+
+
+def _hold(quote_id: str):
+    from ad_buyer.clients.deals_client import DealBookingPendingApproval
+
+    return DealBookingPendingApproval(
+        quote_id=quote_id,
+        approval_id=f"apr-{quote_id}",
+        message="held",
+        body={"status": "pending_approval", "quote_id": quote_id},
+    )
+
+
+class TestHeldBookingReservesItsCost:
+    """A held booking may still be approved and booked, without another
+    budget check, so it reserves its full commitment, not only its minimum
+    spend."""
+
+    @pytest.mark.asyncio
+    async def test_held_quote_blocks_a_second_quote_over_budget(self, orchestrator, clients):
+        # $5,000 budget, max 3 deals; A and B each cost $3,400. A is held.
+        # Reserving only A's minimum spend ($0) let B book too: $6,800 once
+        # A is approved.
+        orchestrator._deals_client_factory(_url("A")).book_deal.side_effect = _hold("A")
+        orchestrator._deals_client_factory(_url("B")).book_deal.return_value = _deal(
+            "B", 6.8, 500_000
+        )
+        quotes = [_quote("A", 6.8, 500_000), _quote("B", 6.8, 500_000)]
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=quotes,
+            budget=5_000.0,
+            count=3,
+            quote_seller_map={q.quote_id: _url(q.quote_id) for q in quotes},
+        )
+
+        assert [p["quote_id"] for p in selection.pending_approvals] == ["A"]
+        assert selection.pending_approvals[0]["reserved_spend"] == 3_400.0
+        assert selection.booked_deals == []
+        clients[_url("B")].book_deal.assert_not_called()
+        assert selection.failed_bookings[0]["quote_id"] == "B"
+        assert selection.failed_bookings[0]["error_code"] == "budget_exceeded"
+        assert "remaining budget 1,600.00" in selection.failed_bookings[0]["error"]
+        assert selection.total_spend == 0.0
+        assert selection.remaining_budget == 1_600.0
+
+    @pytest.mark.asyncio
+    async def test_a_quote_that_fits_beside_the_hold_still_books(self, orchestrator, clients):
+        orchestrator._deals_client_factory(_url("A")).book_deal.side_effect = _hold("A")
+        orchestrator._deals_client_factory(_url("C")).book_deal.return_value = _deal(
+            "C", 10.0, 100_000
+        )
+        quotes = [_quote("A", 6.8, 500_000), _quote("C", 10.0, 100_000)]  # $3,400 + $1,000
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=quotes,
+            budget=5_000.0,
+            count=3,
+            quote_seller_map={q.quote_id: _url(q.quote_id) for q in quotes},
+        )
+        assert [d.deal_id for d in selection.booked_deals] == ["DEAL-C"]
+        assert selection.total_spend == 1_000.0
+        assert selection.remaining_budget == 600.0  # 5,000 - 3,400 held - 1,000 booked
+
+    @pytest.mark.asyncio
+    async def test_minimum_spend_is_reserved_when_larger(self, orchestrator, clients):
+        orchestrator._deals_client_factory(_url("A")).book_deal.side_effect = _hold("A")
+        quotes = [_quote("A", 10.0, 10_000, minimum_spend=1_000.0)]  # CPM cost $100
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=quotes, budget=5_000.0, count=3, quote_seller_map={"A": _url("A")}
+        )
+        assert selection.pending_approvals[0]["reserved_spend"] == 1_000.0
+        assert selection.remaining_budget == 4_000.0
+
+    @pytest.mark.asyncio
+    async def test_open_volume_hold_reserves_its_minimum_spend(self, orchestrator, clients):
+        # No volume: the cost can't be computed, so only the minimum spend is
+        # reserved, as for a booking.
+        orchestrator._deals_client_factory(_url("A")).book_deal.side_effect = _hold("A")
+        quotes = [_quote("A", 6.8, None, minimum_spend=20.0)]
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=quotes, budget=50.0, count=3, quote_seller_map={"A": _url("A")}
+        )
+        assert selection.pending_approvals[0]["reserved_spend"] == 20.0
+        assert selection.remaining_budget == 30.0
+
+    @pytest.mark.asyncio
+    async def test_hold_over_budget_is_refused_before_it_is_sent(self, orchestrator, clients):
+        quotes = [_quote("A", 6.8, 500_000)]
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=quotes, budget=3_000.0, count=3, quote_seller_map={"A": _url("A")}
+        )
+        orchestrator._deals_client_factory(_url("A")).book_deal.assert_not_called()
+        assert selection.pending_approvals == []
+        assert selection.failed_bookings[0]["error_code"] == "budget_exceeded"
+
+
+class TestApprovedHoldCost:
+    @pytest.mark.asyncio
+    async def test_approved_at_the_reserved_cost_is_quiet(self, orchestrator, clients, caplog):
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        orchestrator._deals_client_factory(_url("A")).book_deal.return_value = _deal(
+            "A", 6.8, 500_000
+        )
+        outcome = await orchestrator.resubmit_pending_booking(
+            {
+                "quote_id": "A",
+                "approval_id": "apr-A",
+                "seller_url": _url("A"),
+                "reserved_spend": 3_400.0,
+            }
+        )
+        assert outcome["status"] == "booked"
+        assert "above the" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_approved_above_the_reserved_cost_is_logged(self, orchestrator, clients, caplog):
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        orchestrator._deals_client_factory(_url("A")).book_deal.return_value = _deal(
+            "A", 8.0, 500_000
+        )
+        outcome = await orchestrator.resubmit_pending_booking(
+            {
+                "quote_id": "A",
+                "approval_id": "apr-A",
+                "seller_url": _url("A"),
+                "reserved_spend": 3_400.0,
+            }
+        )
+        assert outcome["status"] == "booked"  # booked, not undone
+        assert "costing 4000.00, above the 3400.00 reserved" in caplog.text
+
+
+class TestHeldBookingOverHttp:
+    """The same budget scenario through the real DealsClient, against a fake
+    approval-gated seller (HTTP 202 for A, 201 for B)."""
+
+    @pytest.mark.asyncio
+    async def test_held_quote_reserves_over_http(self):
+        import httpx
+
+        from ad_buyer.clients.deals_client import DealsClient
+
+        posted: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            import json
+
+            quote_id = json.loads(request.content)["quote_id"]
+            posted.append(quote_id)
+            if quote_id == "A":
+                return httpx.Response(
+                    202,
+                    json={
+                        "status": "pending_approval",
+                        "quote_id": "A",
+                        "approval_id": "apr-A",
+                        "message": "This booking requires seller approval.",
+                    },
+                )
+            return httpx.Response(201, json=_deal(quote_id, 6.8, 500_000).model_dump(mode="json"))
+
+        def factory(seller_url: str, **kwargs):
+            c = DealsClient(seller_url=seller_url, timeout=5.0)
+            c._client = httpx.AsyncClient(
+                base_url=seller_url, transport=httpx.MockTransport(handler)
+            )
+            return c
+
+        orchestrator = MultiSellerOrchestrator(
+            registry_client=AsyncMock(),
+            deals_client_factory=factory,
+            event_bus=AsyncMock(),
+            quote_normalizer=QuoteNormalizer(),
+        )
+        quotes = [_quote("A", 6.8, 500_000), _quote("B", 6.8, 500_000)]
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=quotes,
+            budget=5_000.0,
+            count=3,
+            quote_seller_map={q.quote_id: "http://seller.test" for q in quotes},
+        )
+        assert posted == ["A"]  # B was never sent
+        assert selection.pending_approvals[0]["approval_id"] == "apr-A"
+        assert selection.pending_approvals[0]["reserved_spend"] == 3_400.0
+        assert selection.failed_bookings[0]["error_code"] == "budget_exceeded"
+
+
+class TestChatShowsTheReservation:
+    def test_held_booking_shows_what_it_reserves(self):
+        from types import SimpleNamespace
+
+        from ad_buyer.interfaces.chat.main import _format_orchestration_result
+
+        selection = SimpleNamespace(
+            booked_deals=[],
+            failed_bookings=[],
+            pending_approvals=[
+                {
+                    "quote_id": "A",
+                    "seller_id": "s",
+                    "approval_id": "apr-A",
+                    "reserved_spend": 3_400.0,
+                }
+            ],
+            total_spend=0.0,
+            remaining_budget=1_600.0,
+        )
+        text = _format_orchestration_result(
+            SimpleNamespace(selection=selection, discovered_sellers=[], ranked_quotes=[])
+        )
+        assert "reserves $3,400.00 of the budget" in text

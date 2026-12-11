@@ -455,8 +455,9 @@ class DealSelection:
             deals yet: pass an entry to
             ``MultiSellerOrchestrator.resubmit_pending_booking`` once the
             seller has decided. Each one counts toward the deal count and
-            reserves its minimum spend, so an approval later can't take the
-            campaign past ``count`` or the budget.
+            reserves what it will cost if approved (CPM x impressions, or
+            the minimum spend if larger), so an approval later can't take
+            the campaign past ``count`` or the budget.
     """
 
     booked_deals: list[DealResponse]
@@ -2128,8 +2129,11 @@ class MultiSellerOrchestrator:
             except DealBookingPendingApproval as pending:
                 # The seller holds the booking for its operator (HTTP 202).
                 # Not a failure and not a deal: keep it so the caller can
-                # re-submit once the seller decides, and reserve its spend.
-                reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                # re-submit once the seller decides. Reserve what it will
+                # cost if approved (the same commitment checked above), so a
+                # later quote in this call can't spend the same budget: a
+                # re-submit books without checking the budget again.
+                reserved = commitment
                 remaining_budget -= reserved
                 held_request = pending.booking_request or DealBookingRequest(
                     quote_id=nq.quote_id, audience_plan=audience_plan
@@ -2279,6 +2283,19 @@ class MultiSellerOrchestrator:
             return outcome
 
         outcome.update(status="booked", deal=deal)
+        reserved = float(pending.get("reserved_spend") or 0.0)
+        booked_cost = _deal_cost(deal.pricing.final_cpm, deal.terms.impressions)
+        if booked_cost is not None and booked_cost > reserved + _BUDGET_EPSILON:
+            # The approved deal costs more than the hold reserved (the seller
+            # confirmed a higher CPM or volume): it is booked, but say so.
+            logger.warning(
+                "Held booking of quote %s was approved as deal %s costing %.2f, above "
+                "the %.2f reserved for it",
+                quote_id,
+                deal.deal_id,
+                booked_cost,
+                reserved,
+            )
         if pending.get("degradation_log"):
             outcome["degradation_log"] = pending["degradation_log"]
         await self._emit(
