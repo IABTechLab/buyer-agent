@@ -17,6 +17,7 @@ import dataclasses
 import logging
 import sqlite3
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any
@@ -27,7 +28,6 @@ from ..orchestration.multi_seller import (
     InventoryRequirements,
     MultiSellerOrchestrator,
 )
-from ..registry.models import AgentCard, TrustLevel
 
 logger = logging.getLogger(__name__)
 
@@ -68,21 +68,6 @@ def _flight_date(name: str, value: str) -> date:
         return date.fromisoformat(value.strip())
     except ValueError:
         raise ValueError(f"{name} must be a date in YYYY-MM-DD form, got {value!r}") from None
-
-
-class FixedSellers:
-    """Discovery over seller URLs the caller named explicitly."""
-
-    def __init__(self, seller_urls: list[str]):
-        self._urls = [u.strip().rstrip("/") for u in seller_urls if u and u.strip()]
-
-    async def discover_sellers(
-        self, capabilities_filter: list[str] | None = None
-    ) -> list[AgentCard]:
-        return [
-            AgentCard(agent_id=url, name=url, url=url, trust_level=TrustLevel.VERIFIED)
-            for url in self._urls
-        ]
 
 
 def build_request(
@@ -240,26 +225,11 @@ async def book_deals(
         origin = by_quote.get(deal.quote_id or "")
         seller_url = origin.seller_url if origin else None
         seller_id = origin.seller_id if origin else None
-        booked.append(
-            {
-                "deal_id": deal.deal_id,
-                "issued_by": "seller",
-                "quote_id": deal.quote_id,
-                "status": deal.status,
-                "seller_id": seller_id,
-                "seller_url": seller_url,
-                "product_id": deal.product.product_id,
-                "product_name": deal.product.name,
-                "deal_type": deal.deal_type,
-                "final_cpm": deal.pricing.final_cpm,
-                "impressions": deal.terms.impressions,
-                "flight_start": deal.terms.flight_start,
-                "flight_end": deal.terms.flight_end,
-                "currency": getattr(deal.pricing, "currency", None) or "USD",
-                "cost": _deal_cost(deal),
-                "local_record_id": _record_deal(store, deal, seller_url, seller_id),
-            }
-        )
+        booked.append(_booked_entry(deal, seller_url, seller_id, store))
+    held = [
+        _held_entry(entry, by_quote.get(entry.get("quote_id") or ""), params.impressions)
+        for entry in (getattr(result.selection, "pending_approvals", None) or [])
+    ]
     over_budget = [
         r.quote
         for r in result.quote_results
@@ -268,7 +238,7 @@ async def book_deals(
         and r.quote.pricing.final_cpm > requirements.max_cpm
     ]
     notes = []
-    if not booked and over_budget:
+    if not booked and not held and over_budget:
         notes.append(
             f"{len(over_budget)} quote(s) were above ${requirements.max_cpm:.2f} CPM, the most "
             f"{params.impressions:,} impressions x {max_deals} deal(s) can cost within the "
@@ -276,7 +246,9 @@ async def book_deals(
         )
     return {
         "booked": booked,
-        "committed_cost": round(sum(b["cost"] or 0.0 for b in booked), 2),
+        "pending_seller_approval": held,
+        "committed_cost": _total_cost(booked),
+        "held_cost": _total_cost(held),
         "budget": budget,
         "max_cpm_applied": round(requirements.max_cpm, 4),
         **({"notes": notes} if notes else {}),
@@ -285,6 +257,111 @@ async def book_deals(
         "remaining_budget": result.selection.remaining_budget,
         "sellers": len(result.discovered_sellers),
         "quote_errors": [f"{r.seller_id}: {r.error}" for r in result.quote_results if r.error],
+    }
+
+
+def _booked_entry(
+    deal: Any, seller_url: str | None, seller_id: str | None, store: Any
+) -> dict[str, Any]:
+    """A booked deal as the tool reports it; also records it in the DealStore."""
+    return {
+        "deal_id": deal.deal_id,
+        "issued_by": "seller",
+        "quote_id": deal.quote_id,
+        "status": deal.status,
+        "seller_id": seller_id,
+        "seller_url": seller_url,
+        "product_id": deal.product.product_id,
+        "product_name": deal.product.name,
+        "deal_type": deal.deal_type,
+        "final_cpm": deal.pricing.final_cpm,
+        "impressions": deal.terms.impressions,
+        "flight_start": deal.terms.flight_start,
+        "flight_end": deal.terms.flight_end,
+        "currency": getattr(deal.pricing, "currency", None) or "USD",
+        "cost": _deal_cost(deal),
+        "local_record_id": _record_deal(store, deal, seller_url, seller_id),
+    }
+
+
+def _held_entry(entry: dict[str, Any], origin: Any, impressions: int) -> dict[str, Any]:
+    """A booking the seller holds for its operator (HTTP 202), as the tool reports it.
+
+    Keeps what a re-submit needs (``seller_url``, the held ``booking_request``
+    and, once set, its ``resubmit_idempotency_key``): the seller's approval
+    covers exactly that request, so it is re-posted rather than re-quoted.
+    """
+    quote = origin.quote if origin is not None else None
+    cpm = quote.pricing.final_cpm if quote is not None else None
+    return {
+        **entry,
+        # The buyer's key for the seller (as on a booked deal), not the quote's.
+        "seller_id": origin.seller_id if origin is not None else entry.get("seller_id"),
+        "product_id": quote.product.product_id if quote is not None else None,
+        "final_cpm": cpm,
+        "impressions": impressions,
+        "cost": round(cpm * impressions / 1000, 2) if cpm is not None else None,
+    }
+
+
+def _total_cost(lines: list[dict[str, Any]]) -> float:
+    return round(sum(line.get("cost") or 0.0 for line in lines), 2)
+
+
+async def resubmit_held(
+    orchestrator: MultiSellerOrchestrator, prior: dict[str, Any], *, store: Any
+) -> dict[str, Any]:
+    """Re-submit the bookings a seller held in ``prior`` (a book_deals result).
+
+    Each held request is re-posted as it was held (same quote, same key on
+    every re-submit), so a seller that has approved it issues the deal and
+    one that hasn't keeps holding it; nothing is re-quoted, so the seller
+    never gets a second approval request. Booked ones move to ``booked``
+    (and the DealStore), rejected or expired ones to ``failed``; the rest
+    stay held.
+    """
+    booked = list(prior.get("booked") or [])
+    failed = list(prior.get("failed") or [])
+    still_held: list[dict[str, Any]] = []
+    outcomes: list[dict[str, Any]] = []
+    for entry in prior.get("pending_seller_approval") or []:
+        entry = dict(entry)
+        try:
+            outcome = await orchestrator.resubmit_pending_booking(entry)
+        except Exception as exc:  # best effort: keep it held, report why
+            logger.exception("Re-submitting held booking %s failed", entry.get("quote_id"))
+            outcome = {"quote_id": entry.get("quote_id"), "status": "error", "error": str(exc)}
+        status = outcome.get("status")
+        outcomes.append({k: v for k, v in outcome.items() if k != "deal"})
+        if status == "booked":
+            booked.append(
+                _booked_entry(
+                    outcome["deal"], entry.get("seller_url"), entry.get("seller_id"), store
+                )
+            )
+        elif status in ("rejected", "expired"):
+            failed.append(
+                {
+                    "quote_id": entry.get("quote_id"),
+                    "seller_id": entry.get("seller_id"),
+                    "error": f"seller {status} the held booking",
+                    "error_code": outcome.get("error_code"),
+                }
+            )
+        else:
+            if outcome.get("approval_id"):
+                entry["approval_id"] = outcome["approval_id"]
+            if status != "pending":
+                entry["last_error"] = outcome.get("error") or outcome.get("error_code") or status
+            still_held.append(entry)
+    return {
+        **prior,
+        "booked": booked,
+        "pending_seller_approval": still_held,
+        "committed_cost": _total_cost(booked),
+        "held_cost": _total_cost(still_held),
+        "failed": failed,
+        "resubmitted": outcomes,
     }
 
 
@@ -298,44 +375,83 @@ def _deal_cost(deal: Any) -> float | None:
 
 # Bookings already made under an idempotency key, so an MCP client that
 # re-issues book_deals after a slow response gets the earlier result back
-# instead of a second deal. In-process, kept for a day.
+# instead of a second deal. Kept for a day, in this process only: the cache
+# doesn't survive a restart and isn't shared between server workers.
 IDEMPOTENCY_TTL_SECONDS = 24 * 3600
 _BOOKED_BY_KEY: dict[str, tuple[str, float, dict[str, Any]]] = {}
-_KEY_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+@dataclasses.dataclass
+class _KeyLock:
+    lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
+# One lock per key while a call with that key runs or waits; dropped when
+# the last one finishes, so the map doesn't grow with every key ever used.
+_KEY_LOCKS: dict[str, _KeyLock] = {}
+
+
+def _remember(key: str, fingerprint: str, result: dict[str, Any]) -> None:
+    _BOOKED_BY_KEY[key] = (fingerprint, time.monotonic() + IDEMPOTENCY_TTL_SECONDS, result)
+
+
+def _has_commitments(result: dict[str, Any]) -> bool:
+    return bool(result.get("booked") or result.get("pending_seller_approval"))
 
 
 async def book_once(
     idempotency_key: str | None,
     fingerprint: str,
     book: Callable[[], Awaitable[dict[str, Any]]],
+    resume: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Run ``book`` at most once per ``idempotency_key``.
 
     A repeat with the same key and the same request returns the first
     result with ``replayed: true``; a concurrent repeat waits for the first
     to finish. The same key with a different request is a ValueError. A
-    call that booked nothing isn't remembered, so retrying it tries again.
-    Without a key, ``book`` always runs.
+    call that booked nothing and holds nothing isn't remembered, so
+    retrying it tries again.
+
+    When the remembered result has bookings a seller is holding for
+    approval, a repeat runs ``resume`` on it (re-submitting those held
+    requests) instead of booking again, and remembers what that returns.
+    Without a key, ``book`` always runs; if the seller holds a booking, a
+    key is generated and returned (``idempotency_key``) so the caller can
+    re-submit it later.
     """
     if not idempotency_key:
-        return await book()
-    lock = _KEY_LOCKS.setdefault(idempotency_key, asyncio.Lock())
-    async with lock:
-        now = time.monotonic()
-        for key in [k for k, (_, exp, _) in _BOOKED_BY_KEY.items() if exp <= now]:
-            _BOOKED_BY_KEY.pop(key, None)
-        prior = _BOOKED_BY_KEY.get(idempotency_key)
-        if prior is not None:
-            if prior[0] != fingerprint:
-                raise ValueError(
-                    f"idempotency_key {idempotency_key!r} was already used for a different booking"
-                )
-            return {**prior[2], "replayed": True}
         result = await book()
-        if result.get("booked"):
-            _BOOKED_BY_KEY[idempotency_key] = (
-                fingerprint,
-                now + IDEMPOTENCY_TTL_SECONDS,
-                result,
-            )
+        if result.get("pending_seller_approval") and resume is not None:
+            key = f"auto-{uuid.uuid4().hex}"
+            result = {**result, "idempotency_key": key}
+            _remember(key, fingerprint, result)
         return result
+    entry = _KEY_LOCKS.setdefault(idempotency_key, _KeyLock())
+    entry.users += 1
+    try:
+        async with entry.lock:
+            now = time.monotonic()
+            for key in [k for k, (_, exp, _) in _BOOKED_BY_KEY.items() if exp <= now]:
+                _BOOKED_BY_KEY.pop(key, None)
+            prior = _BOOKED_BY_KEY.get(idempotency_key)
+            if prior is not None:
+                if prior[0] != fingerprint:
+                    raise ValueError(
+                        f"idempotency_key {idempotency_key!r} was already used for a "
+                        "different booking"
+                    )
+                result = prior[2]
+                if result.get("pending_seller_approval") and resume is not None:
+                    result = await resume(result)
+                    _remember(idempotency_key, fingerprint, result)
+                return {**result, "replayed": True}
+            result = await book()
+            if _has_commitments(result):
+                _remember(idempotency_key, fingerprint, result)
+            return result
+    finally:
+        entry.users -= 1
+        if entry.users == 0 and _KEY_LOCKS.get(idempotency_key) is entry:
+            del _KEY_LOCKS[idempotency_key]

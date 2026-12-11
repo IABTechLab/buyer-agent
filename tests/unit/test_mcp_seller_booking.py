@@ -289,15 +289,39 @@ class TestBookDealsTool:
         orchestrator.orchestrate.assert_not_called()
 
 
-class TestFixedSellers:
-    @pytest.mark.asyncio
-    async def test_named_seller_only(self):
-        cards = await seller_booking_service.FixedSellers([f"{SELLER}/", ""]).discover_sellers()
-        assert [c.url for c in cards] == [SELLER]
+class TestNamedSeller:
+    """``seller_url`` uses #167's StaticSellerRegistry; without it, the default."""
 
-    def test_orchestrator_uses_named_seller(self):
-        orch = mcp_server._get_booking_orchestrator(SELLER)
-        assert isinstance(orch._registry, seller_booking_service.FixedSellers)
+    @pytest.mark.asyncio
+    async def test_orchestrator_uses_named_seller(self):
+        from ad_buyer.registry import StaticSellerRegistry
+
+        orch = mcp_server._get_booking_orchestrator(f"{SELLER}/")
+        assert isinstance(orch._registry, StaticSellerRegistry)
+        assert [c.url for c in await orch._registry.discover_sellers()] == [SELLER]
+
+    def test_default_is_create_booking_registry(self, monkeypatch):
+        """No seller_url: #167's create_booking_registry (SELLER_ENDPOINTS here)."""
+        import importlib
+
+        from ad_buyer.config.settings import Settings
+        from ad_buyer.registry import StaticSellerRegistry
+
+        settings_module = importlib.import_module("ad_buyer.config.settings")
+        monkeypatch.setattr(
+            settings_module,
+            "get_settings",
+            lambda: Settings(
+                _env_file=None,
+                seller_endpoints="http://a.example.com,http://b.example.com",
+                aamp_registry_url="",
+            ),
+        )
+
+        orch = mcp_server._get_booking_orchestrator()
+
+        assert isinstance(orch._registry, StaticSellerRegistry)
+        assert orch._registry.seller_urls == ["http://a.example.com", "http://b.example.com"]
 
 
 class TestOperatorOnly:
@@ -317,6 +341,28 @@ class TestOperatorOnly:
         args = {**args, "flight_start": "2027-01-10", "flight_end": "2027-01-31"}
 
         out = json.loads(_text(await mcp.call_tool(tool, args)))
+
+        assert out["error"] == "authentication_required"
+        orchestrator.discover_sellers.assert_not_called()
+        orchestrator.orchestrate.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool", ["request_quotes", "book_deals"])
+    async def test_real_http_classification_denies_without_a_key(
+        self, monkeypatch, orchestrator, tool
+    ):
+        """Through the real transport check: an HTTP request with no key."""
+        from unittest.mock import MagicMock
+
+        ctx = MagicMock()
+        ctx.request_context.request = MagicMock(headers={})
+        monkeypatch.setattr(mcp_server.mcp, "get_context", lambda: ctx)
+        args = {**_BOOK_ARGS}
+        if tool == "request_quotes":
+            args.pop("budget")
+
+        fn = getattr(mcp_server, tool)
+        out = json.loads(await fn(**args))
 
         assert out["error"] == "authentication_required"
         orchestrator.discover_sellers.assert_not_called()
@@ -513,3 +559,189 @@ class TestIdempotencyKey:
         out = await _book(idempotency_key="k-4")
         assert orchestrator.orchestrate.call_count == 2
         assert out["booked"] and "replayed" not in out
+
+
+# ---------------------------------------------------------------------------
+# Seller approval holds (#160): reported, remembered, re-submitted on a repeat
+# ---------------------------------------------------------------------------
+
+
+def _held(orchestrator):
+    """The seller holds the booking for its operator (HTTP 202)."""
+    selection = orchestrator.orchestrate.return_value.selection
+    selection.booked_deals = []
+    selection.pending_approvals = [
+        {
+            "quote_id": "qt-1",
+            "approval_id": "apr-1",
+            "seller_id": "publisher-own-id",  # the quote's, not the registry's
+            "seller_url": SELLER,
+            "reserved_spend": 0.0,
+            "message": "held for approval",
+            "booking_request": {"quote_id": "qt-1"},
+        }
+    ]
+
+
+class TestHeldBookings:
+    @pytest.mark.asyncio
+    async def test_held_booking_is_reported(self, orchestrator, store):
+        _held(orchestrator)
+        out = await _book(idempotency_key="h-1")
+
+        assert out["booked"] == []
+        [held] = out["pending_seller_approval"]
+        assert (held["quote_id"], held["approval_id"]) == ("qt-1", "apr-1")
+        assert held["seller_id"] == "seller-1"  # the registry key, as on a booked deal
+        assert (held["final_cpm"], held["cost"]) == (6.8, 3400.0)
+        assert out["held_cost"] == 3400.0 and out["committed_cost"] == 0
+        assert "notes" not in out  # not "over budget"
+        assert store.list_deals() == []  # no deal yet
+
+    @pytest.mark.asyncio
+    async def test_repeat_resubmits_the_held_request_instead_of_booking_again(
+        self, orchestrator, store
+    ):
+        _held(orchestrator)
+        await _book(idempotency_key="h-2")
+        orchestrator.resubmit_pending_booking.return_value = {
+            "quote_id": "qt-1",
+            "approval_id": "apr-1",
+            "status": "booked",
+            "deal": _deal(),
+        }
+
+        out = await _book(idempotency_key="h-2")
+
+        assert orchestrator.orchestrate.call_count == 1  # no new quote, no second hold
+        [entry] = [c.args[0] for c in orchestrator.resubmit_pending_booking.call_args_list]
+        assert entry["booking_request"] == {"quote_id": "qt-1"}
+        assert out["replayed"] is True
+        assert out["pending_seller_approval"] == []
+        [booked] = out["booked"]
+        assert booked["deal_id"] == "SELLER-DEAL-1"
+        assert booked["seller_id"] == "seller-1"
+        assert store.get_deal(booked["local_record_id"])["seller_deal_id"] == "SELLER-DEAL-1"
+        assert out["committed_cost"] == 3400.0
+        assert out["resubmitted"][0]["status"] == "booked"
+
+        again = await _book(idempotency_key="h-2")  # now settled: plain replay
+        assert orchestrator.resubmit_pending_booking.call_count == 1
+        assert again["booked"] == out["booked"]
+
+    @pytest.mark.asyncio
+    async def test_still_pending_stays_held(self, orchestrator, store):
+        _held(orchestrator)
+        await _book(idempotency_key="h-3")
+        orchestrator.resubmit_pending_booking.return_value = {
+            "quote_id": "qt-1",
+            "approval_id": "apr-2",
+            "status": "pending",
+        }
+        out = await _book(idempotency_key="h-3")
+        [held] = out["pending_seller_approval"]
+        assert held["approval_id"] == "apr-2"
+        assert out["booked"] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["rejected", "expired"])
+    async def test_rejected_or_expired_moves_to_failed(self, orchestrator, store, status):
+        _held(orchestrator)
+        await _book(idempotency_key=f"h-{status}")
+        orchestrator.resubmit_pending_booking.return_value = {
+            "quote_id": "qt-1",
+            "status": status,
+            "error_code": "x",
+        }
+        out = await _book(idempotency_key=f"h-{status}")
+        assert out["pending_seller_approval"] == []
+        assert out["failed"][-1]["quote_id"] == "qt-1"
+        assert status in out["failed"][-1]["error"]
+
+    @pytest.mark.asyncio
+    async def test_a_resubmit_error_keeps_it_held(self, orchestrator, store):
+        _held(orchestrator)
+        await _book(idempotency_key="h-err")
+        orchestrator.resubmit_pending_booking.side_effect = RuntimeError("seller down")
+        out = await _book(idempotency_key="h-err")
+        [held] = out["pending_seller_approval"]
+        assert "seller down" in held["last_error"]
+
+    @pytest.mark.asyncio
+    async def test_without_a_key_a_key_is_returned_for_the_hold(self, orchestrator, store):
+        _held(orchestrator)
+        out = await _book()
+        key = out["idempotency_key"]
+        assert key.startswith("auto-")
+        orchestrator.resubmit_pending_booking.return_value = {
+            "quote_id": "qt-1",
+            "status": "booked",
+            "deal": _deal(),
+        }
+        again = await _book(idempotency_key=key)
+        assert orchestrator.orchestrate.call_count == 1
+        assert again["booked"][0]["deal_id"] == "SELLER-DEAL-1"
+
+
+class TestKeyLocksArePruned:
+    @pytest.mark.asyncio
+    async def test_no_lock_left_after_calls(self, orchestrator, store):
+        import asyncio
+
+        await asyncio.gather(*(_book(idempotency_key=f"p-{i % 3}") for i in range(9)))
+        assert seller_booking_service._KEY_LOCKS == {}
+        assert orchestrator.orchestrate.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_waiters_share_the_lock_until_the_last_one_leaves(self):
+        """A call arriving while an earlier waiter runs still queues behind it."""
+        import asyncio
+
+        running = 0
+        most = 0
+        gates: list[asyncio.Event] = []
+
+        async def book():
+            nonlocal running, most
+            running += 1
+            most = max(most, running)
+            gate = asyncio.Event()
+            gates.append(gate)
+            await gate.wait()
+            running -= 1
+            return {"booked": []}  # nothing booked: not remembered
+
+        async def settle():
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+        first = asyncio.create_task(seller_booking_service.book_once("w", "f", book))
+        await settle()
+        second = asyncio.create_task(seller_booking_service.book_once("w", "f", book))
+        await settle()
+        assert seller_booking_service._KEY_LOCKS["w"].users == 2
+        gates[0].set()  # first finishes; second takes the lock and runs
+        await first
+        await settle()
+        third = asyncio.create_task(seller_booking_service.book_once("w", "f", book))
+        await settle()
+        assert most == 1  # the third waits for the second
+        gates[1].set()
+        await second
+        await settle()
+        gates[2].set()
+        await third
+        assert most == 1
+        assert "w" not in seller_booking_service._KEY_LOCKS
+
+
+class TestStoreIsClosed:
+    @pytest.mark.asyncio
+    async def test_book_deals_disconnects_its_store(self, orchestrator, monkeypatch):
+        from unittest.mock import MagicMock
+
+        opened = MagicMock()
+        opened.save_deal.return_value = "row-1"
+        monkeypatch.setattr(mcp_server, "_get_deal_store", lambda: opened)
+        await _book()
+        opened.disconnect.assert_called_once()

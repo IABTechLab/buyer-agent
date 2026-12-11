@@ -1060,11 +1060,10 @@ async def discover_sellers(capability: str | None = None) -> str:
 def _get_booking_orchestrator(seller_url: str | None = None) -> Any:
     """Booking orchestrator: the named seller only, or settings-driven discovery."""
     from ..flows.deal_booking_flow import build_default_orchestrator
+    from ..registry import StaticSellerRegistry
 
     if seller_url:
-        return build_default_orchestrator(
-            registry_client=seller_booking_service.FixedSellers([seller_url])
-        )
+        return build_default_orchestrator(registry_client=StaticSellerRegistry([seller_url]))
     return build_default_orchestrator()
 
 
@@ -1144,6 +1143,10 @@ async def book_deals(
     Commits money: the seller issues a real deal ID. Goes through the
     canonical pipeline (discover -> quote -> rank -> negotiate -> book) and
     records each booked deal locally (see list_deals / inspect_deal).
+    There is no buyer-side approval step (unlike REST /bookings without
+    auto_approve): the operator key is the gate, so preview prices with
+    request_quotes first. A seller can still hold a booking for its own
+    operator's approval; see pending_seller_approval.
 
     Args:
         product_id: Seller product ID (see get_seller_media_kit).
@@ -1164,14 +1167,23 @@ async def book_deals(
         idempotency_key: Optional. Repeating a call with the same key and the
             same arguments returns the first booking (``replayed: true``)
             instead of booking again; use it when retrying after a timeout.
+            If a seller held a booking for approval, the repeat re-submits
+            the held request instead (no new quote, so no second approval
+            request). Keys last a day, in this server process only.
 
     Returns a JSON object with:
     - booked: deals with the seller-issued deal_id, quote_id, seller, product,
       deal_type, final_cpm, impressions, flight dates and local_record_id
+    - pending_seller_approval: bookings the seller is holding for its
+      operator (quote_id, approval_id, seller, final_cpm, cost); no deal ID
+      yet. Repeat the call with the same idempotency_key (returned here if
+      you didn't pass one) to re-submit them once the seller approves.
     - failed: quotes that were not booked, with the reason
-    - committed_cost (sum of final CPM x impressions), budget,
-      max_cpm_applied (the ceiling actually used), notes
+    - committed_cost (sum of final CPM x impressions), held_cost (the same
+      for held bookings), budget, max_cpm_applied (the ceiling actually
+      used), notes
     - total_spend, remaining_budget, sellers, quote_errors
+    - replayed / resubmitted: on a repeat with the same idempotency_key
     """
     try:
         requirements, params = seller_booking_service.build_request(
@@ -1202,16 +1214,33 @@ async def book_deals(
         )
 
         async def _book() -> dict:
-            return await seller_booking_service.book_deals(
-                _get_booking_orchestrator(seller_url),
-                requirements,
-                params,
-                budget=budget,
-                max_deals=max_deals,
-                store=_get_deal_store(),
-            )
+            store = _get_deal_store()
+            try:
+                return await seller_booking_service.book_deals(
+                    _get_booking_orchestrator(seller_url),
+                    requirements,
+                    params,
+                    budget=budget,
+                    max_deals=max_deals,
+                    store=store,
+                )
+            finally:
+                if _deal_store_override is None:
+                    store.disconnect()
 
-        result = await seller_booking_service.book_once(idempotency_key, fingerprint, _book)
+        async def _resubmit(prior: dict) -> dict:
+            store = _get_deal_store()
+            try:
+                return await seller_booking_service.resubmit_held(
+                    _get_booking_orchestrator(seller_url), prior, store=store
+                )
+            finally:
+                if _deal_store_override is None:
+                    store.disconnect()
+
+        result = await seller_booking_service.book_once(
+            idempotency_key, fingerprint, _book, _resubmit
+        )
     except ValueError as exc:
         return json.dumps({"error": "invalid_request", "detail": str(exc)})
     return json.dumps(result, indent=2, default=str)
@@ -1277,7 +1306,9 @@ def start_negotiation(
     """Initiate a negotiation with a seller within the demo ecosystem.
 
     Creates a deal in ``negotiating`` status and records the first
-    negotiation round with the buyer's initial price offer.
+    negotiation round with the buyer's initial price offer. This is a
+    local record only: it doesn't contact the seller, and no deal is
+    booked. To get a seller's price use request_quotes; to book, book_deals.
 
     Note: This wraps the internal buyer-seller negotiation in the Agent
     Range demo. Real SSP integrations use seller-initiated deal flows,
