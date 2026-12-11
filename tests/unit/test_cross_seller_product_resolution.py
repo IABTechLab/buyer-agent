@@ -1119,14 +1119,15 @@ class TestCliSaysWhyALineFailed:
         assert "prod-hp: product_substitution_requires_approval: substitute product" in out
 
     def test_flow_error_shapes(self):
-        from ad_buyer.interfaces.cli.main import _failure_reasons
+        from ad_buyer.interfaces.cli.main import _failure_reason
 
-        assert _failure_reasons({"failed": [{"product_id": "p1", "error": "boom"}]}) == "p1: boom"
+        assert _failure_reason({"product_id": "p1", "error": "boom"}) == "boom"
         assert (
-            _failure_reasons({"failed": [{"product_id": "p1", "details": [{"seller_id": "s"}]}]})
-            == "p1: no reason given"
+            _failure_reason({"details": [{"seller_id": "s", "error_code": "c", "error": "why"}]})
+            == "s: c: why"
         )
-        assert _failure_reasons({}) == "Unknown error"
+        assert _failure_reason({"details": [{"seller_id": "s"}]}) == "s: unknown reason"
+        assert "Booking failed: Unknown error" in self._render({"status": "failed"})
 
     def test_explicit_error_still_wins(self):
         out = self._render({"status": "failed", "error": "Approval step failed"})

@@ -44,7 +44,7 @@ MCP tools over Streamable HTTP / SSE require an **operator** API key via `Author
 
 ## Tool Categories
 
-The server exposes 13 tool categories implemented in `interfaces/mcp_server.py`.
+The server exposes 14 tool categories implemented in `interfaces/mcp_server.py`.
 
 | Category | Tools | Description |
 |----------|-------|-------------|
@@ -53,7 +53,8 @@ The server exposes 13 tool categories implemented in `interfaces/mcp_server.py`.
 | Campaign Management | `list_campaigns`, `get_campaign_status`, `check_pacing`, `review_budgets` | Campaign status and budget pacing |
 | Deal Library | `list_deals`, `search_deals`, `inspect_deal`, `import_deals_csv`, `create_deal_manual`, `get_portfolio_summary` | Deal CRUD and portfolio analytics |
 | Seller Discovery | `discover_sellers`, `get_seller_media_kit`, `compare_sellers` | IAB AAMP registry and seller media kits |
-| Negotiation | `start_negotiation`, `get_negotiation_status`, `list_active_negotiations` | Price negotiation lifecycle |
+| Quote and Book | `request_quotes`, `book_deals` | Seller quotes and real bookings through the multi-seller orchestrator |
+| Negotiation | `start_negotiation`, `get_negotiation_status`, `list_active_negotiations` | Local negotiation records (no seller call; use `book_deals` to book) |
 | Orders | `list_orders`, `get_order_status`, `transition_order` | Order management and state transitions |
 | Approvals | `list_pending_approvals`, `approve_or_reject` | Approval gate management |
 | API Keys | `list_api_keys`, `create_api_key`, `revoke_api_key` | Seller API credential management |
@@ -62,7 +63,7 @@ The server exposes 13 tool categories implemented in `interfaces/mcp_server.py`.
 | Reporting | `get_deal_performance`, `get_campaign_report`, `get_pacing_report` | Deal, campaign, and pacing reports |
 | Contextual Enrichment | `classify_content`, `check_brand_safety`, `contextual_search` | Mixpeek-backed IAB classification, brand safety, and inventory search |
 
-See the [auto-generated inventory](../reference/mcp-tools.md) for the byte-exact 43-tool catalog.
+See the [auto-generated inventory](../reference/mcp-tools.md) for the byte-exact 45-tool catalog.
 
 ---
 
@@ -122,7 +123,7 @@ graph TB
         FastAPI["FastAPI"]
         StreamableHTTP["/mcp<br/>(FastMCP Streamable HTTP — canonical)"]
         SSE["/mcp-sse/sse<br/>(FastMCP SSE — legacy fallback)"]
-        Tools["MCP Tool Functions<br/>(13 categories, 43 tools)"]
+        Tools["MCP Tool Functions<br/>(14 categories, 45 tools)"]
         Stores["Store Accessors<br/>DealStore / CampaignStore / OrderStore"]
         DB[(SQLite)]
     end

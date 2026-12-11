@@ -6,11 +6,12 @@
 Tools exposed by the buyer MCP server (`ad_buyer.interfaces.mcp_server`),
 enumerated from the live FastMCP registry.
 
-**Total: 43 tools**
+**Total: 45 tools**
 
 | Tool | Description |
 | --- | --- |
 | `approve_or_reject` | Approve or reject a pending approval request. |
+| `book_deals` | Book deals with sellers: quote, rank and book the best within budget. |
 | `check_brand_safety` | Evaluate page or ad-creative content for brand-safety risk. Classifies content into IAB categories and flags sensitive categories (gambling, adult, etc.). Returns safe/unsafe verdict, risk level (low/medium/high), and flagged categories. |
 | `check_pacing` | Check budget pacing for a campaign. |
 | `classify_content` | Classify page or ad-creative content into IAB v3.0 taxonomy categories using Mixpeek. Supply text content to classify. Returns ranked IAB category matches with hierarchical paths (e.g. Sports > American Football) and confidence scores for contextual targeting. |
@@ -45,6 +46,7 @@ enumerated from the live FastMCP registry.
 | `list_pending_approvals` | List approval requests that are awaiting a decision. |
 | `list_ssp_connectors` | List available SSP connectors and their configuration status. |
 | `list_templates` | List available deal and supply path templates. |
+| `request_quotes` | Request price quotes from sellers for a product. |
 | `review_budgets` | Review budget allocation and spend across all campaigns. |
 | `revoke_api_key` | Revoke (remove) an API key for a seller integration. |
 | `run_setup_wizard` | Run the setup wizard and get the current status of all steps. |

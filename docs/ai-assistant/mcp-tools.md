@@ -71,12 +71,29 @@ Find and compare seller agents.
 
 ---
 
+## Quote and Book
+
+Get prices from sellers and book deals through the same pipeline as REST `/bookings` and chat (discover, quote, rank, negotiate, book). Both tools are operator-only over HTTP.
+
+| Tool | Parameters | Description |
+|------|-----------|-------------|
+| `request_quotes` | `product_id`, `impressions`, `flight_start`, `flight_end` (YYYY-MM-DD), `media_type` (display, video, mobile_app, native, ctv), `deal_type` (PG/PD/PA), `max_cpm`, `target_cpm`, `seller_url` (all optional after the dates) | Quote and rank without booking. `max_cpm` is a ceiling, never sent as the price. |
+| `book_deals` | as `request_quotes`, plus `budget`, `max_deals`, `idempotency_key` (optional) | Book the best quotes within `budget` (no quote above `budget x 1000 / (impressions x max_deals)` CPM). Returns the seller-issued deal IDs, records each deal locally, and lists bookings a seller is holding for approval in `pending_seller_approval`. |
+
+!!! warning
+    `book_deals` commits money and has no buyer-side approval step: the operator key is the gate. Preview with `request_quotes` first.
+
+!!! note
+    Repeating `book_deals` with the same `idempotency_key` and arguments returns the first result instead of booking again. If a seller held a booking for approval, the repeat re-submits the held request (no new quote, so no second approval request); a key is returned for that if you didn't pass one. Keys last a day and live in the MCP server process only: they don't survive a restart and aren't shared between workers.
+
+---
+
 ## Negotiation
 
 Start and track price negotiations with sellers.
 
 !!! note
-    `start_negotiation` creates a deal in `negotiating` status within the Agent Range demo ecosystem. Real SSP integrations use seller-initiated deal flows.
+    `start_negotiation` only records a deal in `negotiating` status locally (the Agent Range demo ecosystem); it doesn't contact the seller and books nothing. To get a seller's price or book a deal, use `request_quotes` and `book_deals`. Real SSP integrations use seller-initiated deal flows.
 
 | Tool | Parameters | Description |
 |------|-----------|-------------|

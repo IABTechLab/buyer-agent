@@ -31,6 +31,25 @@ app = typer.Typer(
 console = Console()
 
 
+def _open_deal_store():
+    """Open the buyer's DealStore (DATABASE_URL), or None if it can't be opened.
+
+    Booking from the CLI records deals in the same store as the REST API,
+    so ``deals`` listings and later lifecycle commands can find them.
+    """
+    import sqlite3
+
+    from ...storage.deal_store import DealStore
+
+    try:
+        store = DealStore(settings.database_url)
+        store.connect()
+        return store
+    except (sqlite3.Error, OSError, ValueError, AttributeError) as e:
+        console.print(f"[yellow]Deal store unavailable ({e}); deals will not be saved.[/yellow]")
+        return None
+
+
 def _create_client() -> OpenDirectClient:
     """Create OpenDirect client from settings.
 
@@ -104,7 +123,8 @@ def book(
 
     # Initialize flow — pass initial state via constructor (CrewAI 1.10.1 removed flow.state setter).  # noqa: E501
     client = _create_client()
-    flow = DealBookingFlow(client, campaign_brief=brief)
+    store = None if dry_run else _open_deal_store()
+    flow = DealBookingFlow(client, store=store, campaign_brief=brief)
 
     # Run the flow
     with Progress(
@@ -175,13 +195,13 @@ def book(
         elif auto_approve:
             console.print("\n[green]Auto-approving all recommendations...[/green]")
             result = flow.approve_all()
-            _show_booking_result(result)
+            _show_booking_result(result, flow.state.booked_lines)
         else:
             # Interactive approval
             approve = typer.confirm("\nApprove all recommendations?")
             if approve:
                 result = flow.approve_all()
-                _show_booking_result(result)
+                _show_booking_result(result, flow.state.booked_lines)
             else:
                 console.print("[yellow]Booking cancelled.[/yellow]")
 
@@ -206,29 +226,8 @@ def book(
         console.print(f"\n[green]Results saved to {output}[/green]")
 
 
-def _failure_reasons(result: dict) -> str:
-    """Why each line failed, from the flow's ``failed`` entries.
-
-    The flow reports per-line failures there (e.g. a substitute product held
-    for approval), not in ``error``, so the CLI showed "Unknown error".
-    """
-    reasons = []
-    for line in result.get("failed") or []:
-        details = line.get("details")
-        if not isinstance(details, list):
-            details = [line]
-        whys = []
-        for d in details:
-            if not isinstance(d, dict) or not (d.get("error") or d.get("error_code")):
-                continue
-            code, error = d.get("error_code"), d.get("error")
-            whys.append(f"{code}: {error}" if code and error else str(code or error))
-        reasons.append(f"{line.get('product_id', '?')}: {'; '.join(whys) or 'no reason given'}")
-    return " | ".join(reasons) or "Unknown error"
-
-
-def _show_booking_result(result: dict) -> None:
-    """Display booking execution result."""
+def _show_booking_result(result: dict, booked_lines: list | None = None) -> None:
+    """Display booking execution result, including the seller-issued deal IDs."""
     status = result.get("status")
     if status == "success":
         console.print(
@@ -240,6 +239,24 @@ def _show_booking_result(result: dict) -> None:
                 title="Booking Complete",
             )
         )
+        if booked_lines:
+            deals = Table(title="Booked Deals")
+            deals.add_column("Deal ID (seller-issued)", style="bold green")
+            deals.add_column("Product", style="magenta")
+            deals.add_column("Seller")
+            deals.add_column("Impressions", justify="right")
+            deals.add_column("CPM", justify="right")
+            deals.add_column("Cost", justify="right", style="green")
+            for line in booked_lines:
+                deals.add_row(
+                    line.deal_id,
+                    line.product_name[:30],
+                    line.seller_id or "",
+                    f"{line.impressions:,}",
+                    f"${line.cpm:.2f}" if line.cpm is not None else "on request",
+                    f"${line.cost:,.2f}",
+                )
+            console.print(deals)
     elif status == "pending_seller_approval":
         console.print(
             Panel(
@@ -250,8 +267,17 @@ def _show_booking_result(result: dict) -> None:
             )
         )
     else:
+        failures = result.get("failed") or []
+        if result.get("error"):
+            console.print(f"[red]Booking failed:[/red] {result['error']}")
+        elif failures:
+            # The reasons are listed per line below.
+            console.print("[red]Booking failed.[/red]")
+        else:
+            console.print("[red]Booking failed:[/red] Unknown error")
+    for failure in result.get("failed") or []:
         console.print(
-            f"[red]Booking failed:[/red] {result.get('error') or _failure_reasons(result)}"
+            f"[red]Not booked:[/red] {failure.get('product_id', '')}: {_failure_reason(failure)}"
         )
 
     pending = result.get("pending_seller_approval") or []
@@ -262,6 +288,30 @@ def _show_booking_result(result: dict) -> None:
                 f"  - {entry.get('product_id', '')} | quote {entry.get('quote_id')} | "
                 f"approval {entry.get('approval_id') or 'n/a'}"
             )
+
+
+def _failure_reason(failure: dict) -> str:
+    """Readable reason for a line that wasn't booked.
+
+    A line can carry one ``error``, or ``details``: the orchestrator's
+    per-seller failures (``seller_id``, ``error``, ``error_code``).
+    """
+    if failure.get("error"):
+        return str(failure["error"])
+    details = failure.get("details")
+    if not isinstance(details, list):
+        return str(details) if details else "unknown reason"
+    reasons = []
+    for d in details:
+        if not isinstance(d, dict):
+            reasons.append(str(d))
+            continue
+        code, error = d.get("error_code"), d.get("error")
+        # Both when there are both: the code says what kind of failure it
+        # was (e.g. a substitute held for approval), the error says why.
+        reason = f"{code}: {error}" if code and error else str(error or code or "unknown reason")
+        reasons.append(f"{d['seller_id']}: {reason}" if d.get("seller_id") else reason)
+    return "; ".join(reasons) or "unknown reason"
 
 
 @app.command()

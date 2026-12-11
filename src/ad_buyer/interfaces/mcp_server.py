@@ -52,7 +52,7 @@ from ..clients.mixpeek_client import MixpeekClient, MixpeekError
 from ..config.settings import Settings
 from ..media_kit.client import MediaKitClient
 from ..registry import AampRegistryClient, RegistryClient, create_registry_client
-from ..services import deal_service, discovery_service
+from ..services import deal_service, discovery_service, seller_booking_service
 from ..services.setup_wizard import SetupWizard
 from ..storage import health as storage_health
 from ..storage.campaign_store import CampaignStore
@@ -1057,6 +1057,198 @@ async def discover_sellers(capability: str | None = None) -> str:
     return json.dumps(result, indent=2)
 
 
+def _get_booking_orchestrator(seller_url: str | None = None) -> Any:
+    """Booking orchestrator: the named seller only, or settings-driven discovery."""
+    from ..flows.deal_booking_flow import build_default_orchestrator
+    from ..registry import StaticSellerRegistry
+
+    if seller_url:
+        return build_default_orchestrator(registry_client=StaticSellerRegistry([seller_url]))
+    return build_default_orchestrator()
+
+
+@mcp.tool()
+@_require_operator
+async def request_quotes(
+    product_id: str,
+    impressions: int,
+    flight_start: str,
+    flight_end: str,
+    media_type: str = "display",
+    deal_type: str = "PD",
+    max_cpm: float = 0,
+    target_cpm: float = 0,
+    seller_url: str | None = None,
+) -> str:
+    """Request price quotes from sellers for a product.
+
+    Goes through the canonical pipeline (discover -> quote -> rank). Quotes
+    only; nothing is booked. Use this before book_deals to preview prices.
+
+    Args:
+        product_id: Seller product ID (see get_seller_media_kit).
+        impressions: Impression volume to quote.
+        flight_start: Flight start date (YYYY-MM-DD).
+        flight_end: Flight end date (YYYY-MM-DD), not before the start.
+        media_type: display, video, mobile_app, native or ctv. The seller's
+            catalog decides per product; linear TV can't be quoted here.
+        deal_type: PG, PD or PA.
+        max_cpm: Ceiling CPM; quotes above it are dropped (0 = none). Not sent
+            to the seller as a price.
+        target_cpm: Optional opening price to ask the seller for (0 = none).
+        seller_url: Quote only this seller. Omit to use seller discovery.
+
+    Returns a JSON object with:
+    - sellers: number of sellers asked
+    - quotes: ranked quotes (best first) with quote_id, seller, product,
+      deal_type, final_cpm, effective_cpm, impressions, expires_at, score
+    - errors: per-seller failures
+    """
+    try:
+        requirements, params = seller_booking_service.build_request(
+            product_id=product_id,
+            impressions=impressions,
+            media_type=media_type,
+            deal_type=deal_type,
+            flight_start=flight_start,
+            flight_end=flight_end,
+            max_cpm=max_cpm,
+            target_cpm=target_cpm,
+        )
+    except ValueError as exc:
+        return json.dumps({"error": "invalid_request", "detail": str(exc)})
+    orchestrator = _get_booking_orchestrator(seller_url)
+    result = await seller_booking_service.request_quotes(orchestrator, requirements, params)
+    return json.dumps(result, indent=2, default=str)
+
+
+@mcp.tool()
+@_require_operator
+async def book_deals(
+    product_id: str,
+    budget: float,
+    impressions: int,
+    flight_start: str,
+    flight_end: str,
+    media_type: str = "display",
+    deal_type: str = "PD",
+    max_cpm: float = 0,
+    target_cpm: float = 0,
+    max_deals: int = 1,
+    seller_url: str | None = None,
+    idempotency_key: str = "",
+) -> str:
+    """Book deals with sellers: quote, rank and book the best within budget.
+
+    Commits money: the seller issues a real deal ID. Goes through the
+    canonical pipeline (discover -> quote -> rank -> negotiate -> book) and
+    records each booked deal locally (see list_deals / inspect_deal).
+    There is no buyer-side approval step (unlike REST /bookings without
+    auto_approve): the operator key is the gate, so preview prices with
+    request_quotes first. A seller can still hold a booking for its own
+    operator's approval; see pending_seller_approval.
+
+    Args:
+        product_id: Seller product ID (see get_seller_media_kit).
+        budget: Spend limit for this call. Each deal books ``impressions``, so
+            nothing above budget x 1000 / (impressions x max_deals) CPM is
+            booked.
+        impressions: Impression volume to book per deal.
+        flight_start: Flight start date (YYYY-MM-DD).
+        flight_end: Flight end date (YYYY-MM-DD), not before the start.
+        media_type: display, video, mobile_app, native or ctv. The seller's
+            catalog decides per product; linear TV can't be booked here.
+        deal_type: PG, PD or PA.
+        max_cpm: Ceiling CPM; nothing above it is booked (0 = none). Not sent
+            to the seller as a price.
+        target_cpm: Optional opening price to ask the seller for (0 = none).
+        max_deals: Most deals to book (default 1).
+        seller_url: Book only with this seller. Omit to use seller discovery.
+        idempotency_key: Optional. Repeating a call with the same key and the
+            same arguments returns the first booking (``replayed: true``)
+            instead of booking again; use it when retrying after a timeout.
+            If a seller held a booking for approval, the repeat re-submits
+            the held request instead (no new quote, so no second approval
+            request). Keys last a day, in this server process only.
+
+    Returns a JSON object with:
+    - booked: deals with the seller-issued deal_id, quote_id, seller, product,
+      deal_type, final_cpm, impressions, flight dates and local_record_id
+    - pending_seller_approval: bookings the seller is holding for its
+      operator (quote_id, approval_id, seller, final_cpm, cost); no deal ID
+      yet. Repeat the call with the same idempotency_key (returned here if
+      you didn't pass one) to re-submit them once the seller approves.
+    - unconfirmed: bookings whose answer never came back (the seller may
+      have booked). Repeat the call with the same idempotency_key to
+      confirm them with the original request; they are never re-quoted.
+    - failed: quotes that were not booked, with the reason
+    - committed_cost (sum of final CPM x impressions), held_cost and
+      unconfirmed_cost (the same for held and unconfirmed bookings), budget,
+      max_cpm_applied (the ceiling actually used), notes
+    - total_spend, remaining_budget, sellers, quote_errors
+    - replayed / resubmitted: on a repeat with the same idempotency_key
+    """
+    try:
+        requirements, params = seller_booking_service.build_request(
+            product_id=product_id,
+            impressions=impressions,
+            media_type=media_type,
+            deal_type=deal_type,
+            flight_start=flight_start,
+            flight_end=flight_end,
+            max_cpm=max_cpm,
+            target_cpm=target_cpm,
+        )
+        fingerprint = json.dumps(
+            [
+                product_id,
+                budget,
+                impressions,
+                flight_start,
+                flight_end,
+                media_type,
+                deal_type,
+                max_cpm,
+                target_cpm,
+                max_deals,
+                seller_url,
+            ],
+            default=str,
+        )
+
+        async def _book() -> dict:
+            store = _get_deal_store()
+            try:
+                return await seller_booking_service.book_deals(
+                    _get_booking_orchestrator(seller_url),
+                    requirements,
+                    params,
+                    budget=budget,
+                    max_deals=max_deals,
+                    store=store,
+                )
+            finally:
+                if _deal_store_override is None:
+                    store.disconnect()
+
+        async def _resubmit(prior: dict) -> dict:
+            store = _get_deal_store()
+            try:
+                return await seller_booking_service.resubmit_held(
+                    _get_booking_orchestrator(seller_url), prior, store=store
+                )
+            finally:
+                if _deal_store_override is None:
+                    store.disconnect()
+
+        result = await seller_booking_service.book_once(
+            idempotency_key, fingerprint, _book, _resubmit
+        )
+    except ValueError as exc:
+        return json.dumps({"error": "invalid_request", "detail": str(exc)})
+    return json.dumps(result, indent=2, default=str)
+
+
 @mcp.tool()
 @_require_operator
 async def get_seller_media_kit(seller_url: str) -> str:
@@ -1117,7 +1309,9 @@ def start_negotiation(
     """Initiate a negotiation with a seller within the demo ecosystem.
 
     Creates a deal in ``negotiating`` status and records the first
-    negotiation round with the buyer's initial price offer.
+    negotiation round with the buyer's initial price offer. This is a
+    local record only: it doesn't contact the seller, and no deal is
+    booked. To get a seller's price use request_quotes; to book, book_deals.
 
     Note: This wraps the internal buyer-seller negotiation in the Agent
     Range demo. Real SSP integrations use seller-initiated deal flows,

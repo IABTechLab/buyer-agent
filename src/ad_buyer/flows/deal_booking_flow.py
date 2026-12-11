@@ -130,7 +130,7 @@ def _brief_deal_type_preference(brief: dict[str, Any]) -> tuple[list[str] | None
     return (preferred or None), invalid
 
 
-def build_default_orchestrator() -> MultiSellerOrchestrator:
+def build_default_orchestrator(registry_client: Any = None) -> MultiSellerOrchestrator:
     """Build the production MultiSellerOrchestrator from settings.
 
     Registry discovery is config-driven (``create_booking_registry``): the
@@ -144,6 +144,11 @@ def build_default_orchestrator() -> MultiSellerOrchestrator:
     ``product.resolution`` and the audit-class ``negotiation.*`` events
     are observable on the live surface (without a bus,
     ``_emit`` silently no-ops).
+
+    Args:
+        registry_client: Optional discovery client to use instead of the
+            settings-driven registry (e.g. a fixed seller list when the
+            caller names the seller).
     """
     from ..clients.deals_client import DealsClient
     from ..config.settings import get_settings
@@ -152,7 +157,9 @@ def build_default_orchestrator() -> MultiSellerOrchestrator:
 
     settings = get_settings()
     return MultiSellerOrchestrator(
-        registry_client=create_booking_registry(settings),
+        registry_client=(
+            registry_client if registry_client is not None else create_booking_registry(settings)
+        ),
         deals_client_factory=lambda seller_url, **kwargs: DealsClient(seller_url, **kwargs),
         event_bus=get_event_bus_sync(),
         negotiation_config=NegotiationConfig.from_settings(settings),
@@ -349,7 +356,9 @@ class DealBookingFlow(Flow[BookingState]):
         except (sqlite3.Error, OSError, ValueError, AttributeError):
             logger.exception("Failed to persist booking for deal %s", deal_id)
 
-    def _persist_deal_status(self, deal_id: str, new_status: str) -> None:
+    def _persist_deal_status(
+        self, deal_id: str, new_status: str, *, terms: dict[str, Any] | None = None
+    ) -> None:
         """Best-effort update deal status in the store.
 
         Uses DealStore.update_deal_status() which enforces state machine
@@ -358,11 +367,16 @@ class DealBookingFlow(Flow[BookingState]):
         Args:
             deal_id: The deal to update.
             new_status: New status value.
+            terms: Seller-confirmed booking terms, written in the same
+                commit as the status (see ``DealStore.record_booking_terms``).
         """
         if self._store is None:
             return
         try:
-            ok = self._store.update_deal_status(deal_id, new_status, triggered_by="system")
+            # ``terms`` only when there are some, so a store without the
+            # parameter still takes plain status updates.
+            extra = {"terms": terms} if terms else {}
+            ok = self._store.update_deal_status(deal_id, new_status, triggered_by="system", **extra)
             if not ok:
                 logger.warning(
                     "State machine rejected transition to %s for deal %s",
@@ -1063,12 +1077,20 @@ class DealBookingFlow(Flow[BookingState]):
         if self._store is not None:
             for rec in self.state.pending_approvals:
                 try:
+                    # The seller isn't known until booking (the orchestrator
+                    # picks it), so seller_url stays empty here and is
+                    # filled from the seller that confirms the deal.
+                    # ``publisher`` is the LLM's free-text label, not a URL.
+                    brief = self.state.campaign_brief or {}
                     deal_id = self._store.save_deal(
-                        seller_url=getattr(rec, "publisher", ""),
+                        seller_url="",
                         product_id=rec.product_id,
                         product_name=rec.product_name,
                         deal_type="PD",
                         status="awaiting_approval",
+                        impressions=rec.impressions or None,
+                        flight_start=brief.get("start_date") or None,
+                        flight_end=brief.get("end_date") or None,
                     )
                     # Stash the store deal_id on the recommendation for
                     # later use when booking
@@ -1120,8 +1142,16 @@ class DealBookingFlow(Flow[BookingState]):
         deal: Any,
         seller_id: str | None,
         store_deal_id: str | None,
+        *,
+        seller_url: str | None = None,
     ) -> BookedLine:
-        """Record a seller-issued deal as a booked line, persist it, emit the event."""
+        """Record a seller-issued deal as a booked line, persist it, emit the event.
+
+        The deal row gets the seller-confirmed terms and the ``booked``
+        status in one write. ``seller_id`` is the buyer's key for the
+        seller (the registry's ``AgentCard.agent_id``, or its URL with the
+        static registry), not the seller's own organisation ID.
+        """
         # Confirmed terms from the seller's 201 DealResponse take
         # precedence over the researched estimates.
         impressions = deal.terms.impressions or rec.impressions
@@ -1148,10 +1178,26 @@ class DealBookingFlow(Flow[BookingState]):
         )
         self.state.booked_lines.append(booked)
 
-        # Persist booking record and update deal status
+        # Persist the booking record, then the confirmed terms and the
+        # booked status together.
         if store_deal_id:
             self._persist_booking(store_deal_id, booked)
-            self._persist_deal_status(store_deal_id, "booked")
+            self._persist_deal_status(
+                store_deal_id,
+                "booked",
+                terms={
+                    "seller_url": seller_url,
+                    "seller_deal_id": deal.deal_id,
+                    "seller_id": seller_id,
+                    "deal_type": deal.deal_type,
+                    "price": final_cpm,
+                    "original_price": deal.pricing.base_cpm,
+                    "currency": deal.pricing.currency,
+                    "impressions": impressions,
+                    "flight_start": deal.terms.flight_start,
+                    "flight_end": deal.terms.flight_end,
+                },
+            )
 
         # Emit deal.booked event keyed by the seller-issued deal id
         emit_event_sync(
@@ -1197,7 +1243,11 @@ class DealBookingFlow(Flow[BookingState]):
             }
         )
         if store_deal_id:
-            self._persist_deal_status(store_deal_id, "failed")
+            # Not "failed": the seller may have booked it, and failed is
+            # terminal, so the retry that confirms the deal couldn't record
+            # it as booked. "booking" (outcome unknown) moves on to booked
+            # or failed once the retry knows.
+            self._persist_deal_status(store_deal_id, "booking")
 
     def _confirm_unconfirmed(
         self,
@@ -1233,7 +1283,11 @@ class DealBookingFlow(Flow[BookingState]):
             if status == "booked":
                 del self.state.unconfirmed_bookings[rec.product_id]
                 self._record_seller_deal(
-                    rec, outcome["deal"], entry.get("seller_id"), store_deal_id
+                    rec,
+                    outcome["deal"],
+                    entry.get("registry_seller_id") or entry.get("seller_id"),
+                    store_deal_id,
+                    seller_url=entry.get("seller_url"),
                 )
             elif status == "held":
                 del self.state.unconfirmed_bookings[rec.product_id]
@@ -1243,6 +1297,7 @@ class DealBookingFlow(Flow[BookingState]):
                         "quote_id": entry.get("quote_id"),
                         "approval_id": outcome.get("approval_id", ""),
                         "seller_id": entry.get("seller_id"),
+                        "registry_seller_id": entry.get("registry_seller_id"),
                         "seller_url": entry.get("seller_url"),
                         "reserved_spend": entry.get("reserved_spend", 0.0),
                         "message": outcome.get("message", ""),
@@ -1445,7 +1500,17 @@ class DealBookingFlow(Flow[BookingState]):
 
             if store_deal_id:
                 self._persist_booking(store_deal_id, booked)
-                self._persist_deal_status(store_deal_id, "booked")
+                self._persist_deal_status(
+                    store_deal_id,
+                    "booked",
+                    terms={
+                        "seller_url": "meta",
+                        "seller_deal_id": campaign_id,
+                        "seller_id": "meta",
+                        "price": booked.cpm,
+                        "impressions": rec.impressions,
+                    },
+                )
 
             emit_event_sync(
                 EventType.DEAL_BOOKED,
@@ -1492,13 +1557,30 @@ class DealBookingFlow(Flow[BookingState]):
 
             booked_deals = result.selection.booked_deals
             held_now = getattr(result.selection, "pending_approvals", None) or []
+            # The buyer's key for each seller (the registry's agent_id), as a
+            # booked line records it; the entry's seller_id is the quote's.
+            registry_ids = {
+                qr.quote.quote_id: qr.seller_id
+                for qr in result.quote_results
+                if qr.quote is not None
+            }
             for entry in held_now:
-                self.state.seller_pending_approvals.append({"product_id": rec.product_id, **entry})
+                self.state.seller_pending_approvals.append(
+                    {
+                        "product_id": rec.product_id,
+                        **entry,
+                        "registry_seller_id": registry_ids.get(entry.get("quote_id") or ""),
+                    }
+                )
             unconfirmed = getattr(result.selection, "unconfirmed_bookings", None) or []
             if not booked_deals and unconfirmed:
                 # No answer came back: the seller may have booked. Keep the
                 # request + key so a retry confirms it, never re-quotes.
-                entry = {"product_id": rec.product_id, **unconfirmed[0]}
+                entry = {
+                    "product_id": rec.product_id,
+                    **unconfirmed[0],
+                    "registry_seller_id": registry_ids.get(unconfirmed[0].get("quote_id") or ""),
+                }
                 self.state.unconfirmed_bookings[rec.product_id] = entry
                 self._fail_unconfirmed(rec, entry, failed_bookings, store_deal_id)
                 continue
@@ -1538,9 +1620,18 @@ class DealBookingFlow(Flow[BookingState]):
                 for qr in result.quote_results
                 if qr.quote is not None
             }
+            quote_seller_urls = {
+                qr.quote.quote_id: qr.seller_url
+                for qr in result.quote_results
+                if qr.quote is not None
+            }
             for deal in booked_deals:
                 self._record_seller_deal(
-                    rec, deal, quote_seller_ids.get(deal.quote_id or ""), store_deal_id
+                    rec,
+                    deal,
+                    quote_seller_ids.get(deal.quote_id or ""),
+                    store_deal_id,
+                    seller_url=quote_seller_urls.get(deal.quote_id or ""),
                 )
 
         booked_now = len(self.state.booked_lines) - booked_before
@@ -1656,63 +1747,6 @@ class DealBookingFlow(Flow[BookingState]):
                 results.append((rec, None, str(exc)))
         return results
 
-    def _record_seller_deal(
-        self,
-        rec: ProductRecommendation,
-        deal: Any,
-        seller_id: str | None,
-        store_deal_id: str | None,
-    ) -> BookedLine:
-        """Record a seller-issued deal as a booked line, persist it, emit the event."""
-        # Confirmed terms from the seller's 201 DealResponse take
-        # precedence over the researched estimates.
-        impressions = deal.terms.impressions or rec.impressions
-        final_cpm = deal.pricing.final_cpm
-        cost = (
-            round(impressions * final_cpm / 1000.0, 2)
-            if final_cpm is not None and impressions
-            else rec.cost
-        )
-        rationale = self._pricing_rationale(deal.pricing.base_cpm, final_cpm)
-        booked = BookedLine(
-            deal_id=deal.deal_id,
-            quote_id=deal.quote_id,
-            product_id=rec.product_id,
-            product_name=rec.product_name,
-            channel=rec.channel,
-            impressions=impressions,
-            cpm=final_cpm,
-            cost=cost,
-            booking_status=deal.status or "booked",
-            booked_at=datetime.now(UTC),
-            seller_id=seller_id,
-            rationale=rationale,
-        )
-        self.state.booked_lines.append(booked)
-
-        # Persist booking record and update deal status
-        if store_deal_id:
-            self._persist_booking(store_deal_id, booked)
-            self._persist_deal_status(store_deal_id, "booked")
-
-        # Emit deal.booked event keyed by the seller-issued deal id
-        emit_event_sync(
-            EventType.DEAL_BOOKED,
-            flow_type="deal_booking",
-            deal_id=deal.deal_id,
-            payload={
-                "deal_id": deal.deal_id,
-                "quote_id": deal.quote_id,
-                "product_id": rec.product_id,
-                "channel": rec.channel,
-                "impressions": impressions,
-                "cost": cost,
-                "final_cpm": final_cpm,
-                "rationale": rationale,
-            },
-        )
-        return booked
-
     def resubmit_seller_approvals(self) -> dict[str, Any]:
         """Re-submit every booking a seller is holding for approval.
 
@@ -1762,7 +1796,11 @@ class DealBookingFlow(Flow[BookingState]):
             summary = {k: v for k, v in outcome.items() if k != "deal"}
             if status == "booked" and rec is not None:
                 line = self._record_seller_deal(
-                    rec, outcome["deal"], entry.get("seller_id"), store_deal_id
+                    rec,
+                    outcome["deal"],
+                    entry.get("registry_seller_id") or entry.get("seller_id"),
+                    store_deal_id,
+                    seller_url=entry.get("seller_url"),
                 )
                 summary["deal_id"] = line.deal_id
             elif status in ("pending", "error", "already_booked"):
