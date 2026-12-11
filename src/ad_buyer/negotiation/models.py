@@ -33,6 +33,9 @@ class NegotiationRound(BaseModel):
     seller_price: float
     action: str  # "counter", "accept", "reject", "final_offer"
     rationale: str = ""
+    #: ISO 4217 currency of ``seller_price`` as the seller sent it; None
+    #: when the seller's reply didn't say (legacy flat replies).
+    currency: str | None = None
     timestamp: datetime = Field(default_factory=utc_now)
 
 
@@ -53,6 +56,8 @@ class NegotiationSession(BaseModel):
     #: only correlation route the booking contract offers (DealBookingRequest
     #: carries a quote_id and no negotiation_id).
     quote_id: str | None = None
+    #: ISO 4217 currency every buyer price in this negotiation is sent in.
+    currency: str = "USD"
     rounds: list[NegotiationRound] = Field(default_factory=list)
     started_at: datetime = Field(default_factory=utc_now)
 

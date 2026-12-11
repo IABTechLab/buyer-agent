@@ -32,6 +32,7 @@ from ..crews.portfolio_crew import create_portfolio_crew
 from ..events.helpers import emit_event_sync
 from ..events.models import EventType
 from ..models.audience_plan import AudiencePlan
+from ..models.currency import DEFAULT_CURRENCY, normalize_currency_code
 from ..models.flow_state import (
     BookedLine,
     BookingState,
@@ -278,6 +279,7 @@ class DealBookingFlow(Flow[BookingState]):
                     "quote_id": getattr(booked_line, "quote_id", None),
                     "seller_id": getattr(booked_line, "seller_id", None),
                     "final_cpm": getattr(booked_line, "cpm", None),
+                    "currency": getattr(booked_line, "currency", None),
                     "rationale": getattr(booked_line, "rationale", None),
                 }
             )
@@ -806,8 +808,10 @@ class DealBookingFlow(Flow[BookingState]):
         RFQ opens at the target, and quotes landing above the ceiling but
         within the band are negotiated down toward it.
 
-        Reads the CampaignBrief/real-driver shape (``kpis.max_cpm_usd`` /
-        ``kpis.target_cpm_usd``) first, falling back to the legacy
+        Reads the CampaignBrief/real-driver shape (``kpis.max_cpm`` /
+        ``kpis.target_cpm``, in the brief's ``currency``) first, then the
+        USD-named ``kpis.max_cpm_usd`` / ``kpis.target_cpm_usd`` (only for
+        a USD brief: they are dollar amounts), falling back to the legacy
         top-level ``max_cpm`` / ``target_cpm`` keys (same idiom as the
         ceiling lookup). A value that is absent or non-positive
         yields None, meaning "not configured".
@@ -815,6 +819,7 @@ class DealBookingFlow(Flow[BookingState]):
         brief = self.state.campaign_brief or {}
         kpis = brief.get("kpis")
         kpis = kpis if isinstance(kpis, dict) else {}
+        usd = self._campaign_currency() == DEFAULT_CURRENCY
 
         def _first_positive(*candidates: Any) -> float | None:
             for raw in candidates:
@@ -822,9 +827,20 @@ class DealBookingFlow(Flow[BookingState]):
                     return float(raw)
             return None
 
-        ceiling = _first_positive(kpis.get("max_cpm_usd"), brief.get("max_cpm"))
-        target = _first_positive(kpis.get("target_cpm_usd"), brief.get("target_cpm"))
+        ceiling = _first_positive(
+            kpis.get("max_cpm"), kpis.get("max_cpm_usd") if usd else None, brief.get("max_cpm")
+        )
+        target = _first_positive(
+            kpis.get("target_cpm"),
+            kpis.get("target_cpm_usd") if usd else None,
+            brief.get("target_cpm"),
+        )
         return ceiling, target
+
+    def _campaign_currency(self) -> str:
+        """ISO 4217 currency the brief's budget and prices are in (USD when unset)."""
+        brief = self.state.campaign_brief or {}
+        return normalize_currency_code(brief.get("currency") or DEFAULT_CURRENCY)
 
     def _recommendation_bounds(self, channel: str) -> RecommendationBounds:
         """Build the deterministic clamp bounds for a channel's LLM output.
@@ -1005,6 +1021,7 @@ class DealBookingFlow(Flow[BookingState]):
                         product_name=rec.product_name,
                         deal_type="PD",
                         status="awaiting_approval",
+                        currency=self._campaign_currency(),
                     )
                     # Stash the store deal_id on the recommendation for
                     # later use when booking
@@ -1254,6 +1271,7 @@ class DealBookingFlow(Flow[BookingState]):
                     booked_at=datetime.now(UTC),
                     seller_id=quote_seller_ids.get(deal.quote_id or ""),
                     rationale=rationale,
+                    currency=deal.pricing.currency,
                 )
                 self.state.booked_lines.append(booked)
 
@@ -1275,6 +1293,7 @@ class DealBookingFlow(Flow[BookingState]):
                         "impressions": impressions,
                         "cost": cost,
                         "final_cpm": final_cpm,
+                        "currency": deal.pricing.currency,
                         "rationale": rationale,
                     },
                 )
@@ -1327,6 +1346,7 @@ class DealBookingFlow(Flow[BookingState]):
         audience_plan = self._typed_audience_plan()
         brief = self.state.campaign_brief
         brief_ceiling, brief_target = self._brief_price_split()
+        currency = self._campaign_currency()
 
         results: list[tuple[ProductRecommendation, OrchestrationResult | None, str | None]] = []
         for rec in approved:
@@ -1363,6 +1383,7 @@ class DealBookingFlow(Flow[BookingState]):
                 # don't contain rec.product_id.
                 product_name=rec.product_name,
                 channel=media_type,
+                currency=currency,
             )
 
             try:

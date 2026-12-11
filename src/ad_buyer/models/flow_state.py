@@ -74,6 +74,9 @@ class BookedLine(BaseModel):
     booking_status: str = Field(..., alias="bookingStatus")
     booked_at: datetime = Field(..., alias="bookedAt")
     seller_id: str | None = Field(default=None, alias="sellerId")
+    currency: str | None = Field(
+        default=None, description="ISO 4217 currency of cpm and cost, as the seller booked it"
+    )
     rationale: str | None = Field(
         default=None,
         description=(
@@ -103,6 +106,7 @@ class CampaignBrief(BaseModel):
     kpis: dict[str, Any] = Field(default_factory=dict)
     channels: list[str] | None = None
     constraints: dict[str, Any] | None = None
+    currency: str = "USD"
 
     model_config = {"populate_by_name": True}
 
