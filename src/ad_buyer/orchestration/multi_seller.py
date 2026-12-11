@@ -46,7 +46,11 @@ from ..clients.capability_client import (
     CapabilityDiscoveryResult,
 )
 from ..clients.contract_mappers import _money_from_float
-from ..clients.deals_client import DealBookingPendingApproval, DealsClientError
+from ..clients.deals_client import (
+    DealBookingOutcomeUnknown,
+    DealBookingPendingApproval,
+    DealsClientError,
+)
 from ..clients.sgp_client import SGPClient
 from ..events.models import Event, EventType
 from ..models.audience_plan import AudiencePlan, AudienceStrictness
@@ -427,6 +431,43 @@ def _is_unapproved_substitute(result: SellerQuoteResult, deal_params: DealParams
     )
 
 
+# The pricing MediaType a seller's product is sold as, from its catalog
+# ``ext.inventory_type`` (or declared ad_formats). Anything else is digital.
+_LINEAR_INVENTORY = frozenset({"linear_tv", "linear"})
+
+
+def _product_media_type(product: Any, deal_params: DealParams) -> tuple[str | None, str | None]:
+    """The wire media type to quote ``product`` with: ``(media_type, error)``.
+
+    The seller's own catalog decides, not the caller's default: a CTV
+    product is quoted as ``ctv`` and any other typed product as
+    ``digital``, whatever the caller sent. Linear TV is refused: it is
+    bought on daypart, CPP and GRP terms the buyer doesn't send, and
+    quoting it as a digital CPM deal books the wrong commercial terms.
+    Without a catalog entry (no catalog client), ``deal_params.media_type``
+    is used as before.
+    """
+    if product is None:
+        return deal_params.media_type, None
+    ext = getattr(product, "ext", None) or {}
+    inventory_type = str(ext.get("inventory_type") or "").strip().lower()
+    from ..clients.opendirect_client import _normalize_ad_format
+
+    formats = {_normalize_ad_format(str(f)) for f in ext.get("ad_formats") or []}
+    if inventory_type in _LINEAR_INVENTORY or (not inventory_type and formats & _LINEAR_INVENTORY):
+        product_id = getattr(product, "id", None) or deal_params.product_id
+        return None, (
+            f"media_type_not_supported: product {product_id!r} is linear TV, which needs "
+            "daypart, CPP and GRP terms this booking path doesn't send; book it with the "
+            "seller's linear TV terms instead"
+        )
+    if inventory_type == "ctv" or (not inventory_type and formats == {"ctv"}):
+        return "ctv", None
+    if inventory_type or formats:
+        return "digital", None
+    return deal_params.media_type, None
+
+
 @dataclass
 class SellerQuoteResult:
     """Result of requesting a quote from a single seller.
@@ -473,6 +514,12 @@ class DealSelection:
             `degrade_plan_for_seller` fired during a retry-on-rejection.
             Keyed by quote_id; absent when the original plan booked
             cleanly. Surfaced into the audit-trail surface (proposal §13a).
+        unconfirmed_bookings: Bookings whose answer never came back
+            (``DealBookingOutcomeUnknown``): the seller may have booked.
+            Each keeps the request and ``idempotency_key`` sent, so
+            ``confirm_unconfirmed_booking`` can replay it; re-quoting
+            instead could book a second deal. Each takes a deal slot and
+            reserves its minimum spend, like a booked deal.
         pending_approvals: Bookings the seller is holding for operator
             approval (HTTP 202 ``pending_approval``). Each entry carries
             ``quote_id``, ``approval_id``, ``seller_id``, ``seller_url``,
@@ -490,6 +537,7 @@ class DealSelection:
     remaining_budget: float
     incompatible_sellers: list[str] = field(default_factory=list)
     degradation_logs: dict[str, DegradationLog] = field(default_factory=dict)
+    unconfirmed_bookings: list[dict[str, Any]] = field(default_factory=list)
     pending_approvals: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -1310,17 +1358,25 @@ class MultiSellerOrchestrator:
                 product_id = resolved_id
                 resolved_for_seller = resolved_id
 
+            # The seller's catalog says what the product is sold as: quote it
+            # with that media type, and never quote linear TV as digital CPM.
+            media_type, media_error = _product_media_type(resolved_product, deal_params)
             # The brief's deal-type preference, against what THIS seller's
             # product is sold as: never quote a type the product isn't sold as.
             deal_type, deal_type_error = _choose_deal_type(deal_params, resolved_product)
-            if deal_type is None:
-                logger.info("Skipping seller %s: %s", seller.agent_id, deal_type_error)
+            skip_error = None
+            if media_type is None:
+                skip_error = media_error
+            elif deal_type is None:
+                skip_error = deal_type_error
+            if skip_error is not None:
+                logger.info("Skipping seller %s: %s", seller.agent_id, skip_error)
                 return SellerQuoteResult(
                     seller_id=seller.agent_id,
                     seller_url=seller_url,
                     quote=None,
                     deal_type=deal_params.deal_type,
-                    error=deal_type_error,
+                    error=skip_error,
                 )
 
             try:
@@ -1333,7 +1389,7 @@ class MultiSellerOrchestrator:
                     flight_start=deal_params.flight_start,
                     flight_end=deal_params.flight_end,
                     target_cpm=deal_params.target_cpm,
-                    media_type=deal_params.media_type,
+                    media_type=media_type,
                     audience_plan=deal_params.audience_plan,
                 )
 
@@ -2037,13 +2093,15 @@ class MultiSellerOrchestrator:
         failed_bookings: list[dict[str, Any]] = []
         incompatible_sellers: list[str] = []
         degradation_logs: dict[str, DegradationLog] = {}
+        unconfirmed_bookings: list[dict[str, Any]] = []
         pending_approvals: list[dict[str, Any]] = []
         remaining_budget = budget
         total_spend = 0.0
 
         for nq in ranked_quotes:
-            # A held booking may still become a deal, so it takes a slot.
-            if len(booked_deals) + len(pending_approvals) >= count:
+            # A held or unconfirmed booking may still become (or already be)
+            # a deal, so each takes a slot.
+            if len(booked_deals) + len(pending_approvals) + len(unconfirmed_bookings) >= count:
                 break
 
             # Skip if minimum spend exceeds remaining budget
@@ -2116,6 +2174,33 @@ class MultiSellerOrchestrator:
                     deal.deal_id,
                     nq.seller_id,
                     deal_cpm_display,
+                )
+
+            except DealBookingOutcomeUnknown as unknown:
+                # No answer came back: the seller may have booked. Keep the
+                # exact request and key so the booking can be confirmed by
+                # replaying it, and don't book another seller in its place.
+                reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                remaining_budget -= reserved
+                unconfirmed_bookings.append(
+                    {
+                        "quote_id": nq.quote_id,
+                        "seller_id": nq.seller_id,
+                        "seller_url": seller_url,
+                        "idempotency_key": unknown.idempotency_key,
+                        "booking_request": unknown.booking_request.model_dump(
+                            mode="json", exclude_none=True
+                        ),
+                        "reserved_spend": reserved,
+                        "error": str(unknown),
+                    }
+                )
+                logger.warning(
+                    "Booking of quote %s with seller %s is unconfirmed (%s); it will be "
+                    "confirmed with the same idempotency key, never re-quoted",
+                    nq.quote_id,
+                    nq.seller_id,
+                    unknown.error_code,
                 )
 
             except DealBookingPendingApproval as pending:
@@ -2195,7 +2280,72 @@ class MultiSellerOrchestrator:
             incompatible_sellers=incompatible_sellers,
             degradation_logs=degradation_logs,
             pending_approvals=pending_approvals,
+            unconfirmed_bookings=unconfirmed_bookings,
         )
+
+    async def confirm_unconfirmed_booking(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Find out whether an unconfirmed booking became a deal.
+
+        Re-posts the exact request with the SAME ``idempotency_key``. The
+        seller dedupes on the key before it checks the quote, so:
+
+        - ``booked``: it had booked (the original deal is returned), or it
+          hadn't and books it now; ``deal`` holds the DealResponse. Either
+          way there is exactly one deal for the quote.
+        - ``unknown``: still no answer; try again later. Never re-quote.
+        - ``already_booked``: 409 ``quote_already_booked`` without a replay
+          (the key's record expired): a deal exists that the buyer can't
+          read. Never re-quote; reconcile with the seller.
+        - ``held``: the seller is holding the booking for its operator
+          (HTTP 202); ``approval_id`` and ``booking_request`` say which. It
+          is re-submitted like any held booking, never re-quoted.
+        - ``not_booked``: the quote is gone (404 / 410), so no deal exists
+          under this key and the line can be re-quoted.
+        - ``error``: any other answer (a 400, auth, conflict, connection);
+          keep it unconfirmed and try again. A 400 doesn't prove nothing
+          was booked, so it is not ``not_booked``.
+
+        Args:
+            entry: An entry from ``DealSelection.unconfirmed_bookings``.
+        """
+        outcome: dict[str, Any] = {"quote_id": entry["quote_id"]}
+        client = self._client_for_booking(entry["seller_url"])
+        request = DealBookingRequest.model_validate(entry["booking_request"])
+        try:
+            deal = await client.book_deal(request, idempotency_key=entry["idempotency_key"])
+        except DealBookingOutcomeUnknown as exc:
+            outcome.update(status="unknown", error_code=exc.error_code, error=str(exc))
+            return outcome
+        except DealBookingPendingApproval as held:
+            outcome.update(
+                status="held",
+                approval_id=held.approval_id,
+                message=held.message,
+                booking_request=request.model_dump(mode="json", exclude_none=True),
+            )
+            return outcome
+        except DealsClientError as exc:
+            if exc.status_code == 409 and exc.error_code == "quote_already_booked":
+                status = "already_booked"
+            elif exc.status_code in (404, 410):
+                status = "not_booked"
+            else:
+                status = "error"
+            outcome.update(status=status, error_code=exc.error_code, error=str(exc))
+            return outcome
+
+        outcome.update(status="booked", deal=deal)
+        await self._emit(
+            EventType.DEAL_BOOKED,
+            payload={
+                "deal_id": deal.deal_id,
+                "quote_id": entry["quote_id"],
+                "seller_id": entry.get("seller_id", ""),
+                "deal_type": deal.deal_type,
+                "final_cpm": deal.pricing.final_cpm,
+            },
+        )
+        return outcome
 
     async def resubmit_pending_booking(self, pending: dict[str, Any]) -> dict[str, Any]:
         """Re-submit a booking the seller held for approval.
@@ -2395,6 +2545,9 @@ class MultiSellerOrchestrator:
         )
         try:
             deal = await client.book_deal(retry_request)
+        except DealBookingOutcomeUnknown:
+            # Not a rejection: the seller may have booked the degraded plan.
+            raise
         except DealBookingPendingApproval as held:
             # Held on the degraded plan: the hold carries that request, and
             # the log of what was degraded to get there.

@@ -210,3 +210,27 @@ class TestSourceLevelAsyncContract:
             ".approve_all() call — offload regression. Wrap with "
             "``await asyncio.to_thread(flow.approve_all)``."
         )
+
+    # The CrewAI calls moved from the API module into booking_service when
+    # the service was split out, so the checks above stopped covering them
+    # (a sync ``flow.approve_recommendations(...)`` in ``approve`` passed).
+    _SYNC_FLOW_CALLS = (
+        "kickoff",
+        "approve_all",
+        "approve_recommendations",
+        "resubmit_seller_approvals",
+    )
+
+    @pytest.mark.parametrize("function", ["execute_booking", "approve", "approve_all", "resubmit"])
+    def test_booking_service_runs_flow_work_off_the_loop(self, function):
+        from ad_buyer.services import booking_service
+
+        calls = self._calls_in_async_functions(booking_service.__file__)
+        assert function in calls, (
+            f"booking_service.{function} is no longer async; update this guard"
+        )
+        sync_calls = set(calls[function]) & set(self._SYNC_FLOW_CALLS)
+        assert not sync_calls, (
+            f"booking_service.{function} calls {sorted(sync_calls)} on the event loop; "
+            "offload with ``await asyncio.to_thread(...)``."
+        )
