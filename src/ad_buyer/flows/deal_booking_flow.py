@@ -130,7 +130,7 @@ def _brief_deal_type_preference(brief: dict[str, Any]) -> tuple[list[str] | None
     return (preferred or None), invalid
 
 
-def build_default_orchestrator() -> MultiSellerOrchestrator:
+def build_default_orchestrator(registry_client: Any = None) -> MultiSellerOrchestrator:
     """Build the production MultiSellerOrchestrator from settings.
 
     Registry discovery is config-driven (``create_booking_registry``): the
@@ -144,6 +144,11 @@ def build_default_orchestrator() -> MultiSellerOrchestrator:
     ``product.resolution`` and the audit-class ``negotiation.*`` events
     are observable on the live surface (without a bus,
     ``_emit`` silently no-ops).
+
+    Args:
+        registry_client: Optional discovery client to use instead of the
+            settings-driven registry (e.g. a fixed seller list when the
+            caller names the seller).
     """
     from ..clients.deals_client import DealsClient
     from ..config.settings import get_settings
@@ -152,7 +157,9 @@ def build_default_orchestrator() -> MultiSellerOrchestrator:
 
     settings = get_settings()
     return MultiSellerOrchestrator(
-        registry_client=create_booking_registry(settings),
+        registry_client=(
+            registry_client if registry_client is not None else create_booking_registry(settings)
+        ),
         deals_client_factory=lambda seller_url, **kwargs: DealsClient(seller_url, **kwargs),
         event_bus=get_event_bus_sync(),
         negotiation_config=NegotiationConfig.from_settings(settings),
