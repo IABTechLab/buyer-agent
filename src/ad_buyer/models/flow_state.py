@@ -148,6 +148,12 @@ class BookingState(BaseModel):
     # Booked lines
     booked_lines: list[BookedLine] = Field(default_factory=list, alias="bookedLines")
 
+    # Bookings a seller is holding for its operator's approval (HTTP 202).
+    # Not deals yet; see MultiSellerOrchestrator.resubmit_pending_booking.
+    seller_pending_approvals: list[dict[str, Any]] = Field(
+        default_factory=list, alias="sellerPendingApprovals"
+    )
+
     # Execution tracking
     execution_status: ExecutionStatus = Field(
         default=ExecutionStatus.INITIALIZED, alias="executionStatus"
