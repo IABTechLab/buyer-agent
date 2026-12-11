@@ -138,6 +138,16 @@ def _format_orchestration_result(result: Any) -> str:
     else:
         lines.append("No deals were booked.")
 
+    pending = getattr(selection, "pending_approvals", None) or []
+    if pending:
+        lines.append(f"Pending seller approval ({len(pending)}):")
+        for entry in pending:
+            lines.append(
+                f"  - quote {entry.get('quote_id')} | seller {entry.get('seller_id')} | "
+                f"approval {entry.get('approval_id') or 'n/a'}: the seller's operator must "
+                "approve before a Deal ID is issued"
+            )
+
     if selection.failed_bookings:
         lines.append(f"Failed bookings ({len(selection.failed_bookings)}):")
         for failure in selection.failed_bookings:
@@ -145,7 +155,7 @@ def _format_orchestration_result(result: Any) -> str:
 
     # Why a seller gave no quote (e.g. a linear TV product refused, or an
     # unresolvable product), so "nothing booked" always says why.
-    quote_errors = [r for r in (result.quote_results or []) if r.error]
+    quote_errors = [r for r in (getattr(result, "quote_results", None) or []) if r.error]
     if not selection.booked_deals and quote_errors:
         lines.append("Seller errors:")
         for r in quote_errors:
@@ -416,7 +426,7 @@ Provide specific, actionable recommendations based on user requirements.""",
             ),
             tools=self._tools,
             verbose=False,
-            memory=True,
+            memory=settings.crew_memory_enabled,
         )
 
     def _initialize_sellers(self) -> None:

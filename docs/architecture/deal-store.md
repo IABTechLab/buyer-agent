@@ -173,7 +173,7 @@ Tracks API-initiated booking jobs. Replaces the in-memory job dictionary used in
 | Column | Type | Description |
 |--------|------|-------------|
 | `id` | `TEXT PK` | Job UUID |
-| `status` | `TEXT` | `pending`, `running`, `awaiting_approval`, `completed`, `failed` |
+| `status` | `TEXT` | `pending`, `running`, `awaiting_approval`, `pending_seller_approval`, `resubmitting`, `completed`, `failed` |
 | `progress` | `REAL` | 0.0 to 1.0 progress indicator |
 | `brief` | `TEXT` | JSON-serialized campaign brief |
 | `auto_approve` | `INTEGER` | Boolean flag (0 or 1) |

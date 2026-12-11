@@ -182,6 +182,61 @@ class TestExecuteBooking:
         assert created[0].approve_all_thread is not None
         assert "MainThread" not in created[0].approve_all_thread
 
+    @pytest.mark.parametrize(
+        ("flow_status", "job_status"),
+        [("pending_seller_approval", "pending_seller_approval"), ("failed", "failed")],
+    )
+    async def test_auto_approve_maps_flow_status(self, store, monkeypatch, flow_status, job_status):
+        # Same mapping as the approve endpoints: every booking held by the
+        # seller is pending_seller_approval, every booking failed is failed.
+        held = [{"product_id": "prod-1", "quote_id": "q-1", "approval_id": "apr-1"}]
+
+        class _Flow(_FakeFlow):
+            def approve_all(self):
+                if flow_status == "pending_seller_approval":
+                    self.state.seller_pending_approvals = list(held)
+                return {"status": flow_status}
+
+        monkeypatch.setattr(booking_service, "DealBookingFlow", lambda *a, **k: _Flow())
+
+        job = booking_service.new_job_record(_brief(), auto_approve=True)
+        await booking_service.execute_booking(
+            "j-held",
+            job,
+            _brief(),
+            auto_approve=True,
+            client=object(),
+            store=store,
+            persist=lambda jid, j: booking_service.persist_job(store, jid, j),
+        )
+
+        assert job["status"] == job_status
+        assert job["progress"] == 1.0
+        if flow_status == "pending_seller_approval":
+            assert job["seller_pending_approvals"] == held
+
+    async def test_resubmit_updates_job(self, store):
+        job = booking_service.new_job_record(_brief(), auto_approve=False)
+        flow = _FakeFlow()
+        flow.state.seller_pending_approvals = [{"quote_id": "q-1"}]
+
+        def _resubmit():
+            flow.state.seller_pending_approvals = []
+            return {"status": "success", "booked": 1}
+
+        flow.resubmit_seller_approvals = _resubmit
+        job["_flow"] = flow
+        job["status"] = "pending_seller_approval"
+
+        result = await booking_service.resubmit(
+            "j-re", job, persist=lambda jid, j: booking_service.persist_job(store, jid, j)
+        )
+
+        assert result["status"] == "success"
+        assert job["status"] == "completed"
+        assert job["seller_pending_approvals"] == []
+        assert store.get_job("j-re")["status"] == "completed"
+
     async def test_failure_is_recorded(self, store, monkeypatch):
         def _boom(*args, **kwargs):
             raise RuntimeError("flow blew up")

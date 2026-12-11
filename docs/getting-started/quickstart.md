@@ -51,7 +51,7 @@ ANTHROPIC_API_KEY=sk-ant-...
     SELLER_ENDPOINTS=
 
     # LLM model overrides — uses provider/model format (native Anthropic, OpenAI, Gemini, Azure, Bedrock)
-    DEFAULT_LLM_MODEL=anthropic/claude-sonnet-4-5-20250929
+    DEFAULT_LLM_MODEL=anthropic/claude-sonnet-5-5
     MANAGER_LLM_MODEL=anthropic/claude-opus-4-8
     # DEFAULT_LLM_MODEL=openai/gpt-4o         # OpenAI example
     # DEFAULT_LLM_MODEL=ollama/llama3          # Local Ollama example

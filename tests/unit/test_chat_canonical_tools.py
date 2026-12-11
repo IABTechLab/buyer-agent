@@ -328,3 +328,27 @@ def test_nothing_booked_reply_says_why_each_seller_gave_no_quote():
 
     assert "No deals were booked." in reply
     assert "seller-a: media_type_not_supported: product 'prod-nbc' is linear TV" in reply
+
+
+# ---------------------------------------------------------------------------
+# ChatInterface honors CREW_MEMORY_ENABLED
+# ---------------------------------------------------------------------------
+
+
+class TestChatAgentMemorySetting:
+    """The chat agent must follow ``settings.crew_memory_enabled`` like every
+    other agent. Hardcoding ``memory=True`` attaches CrewAI memory even when the
+    operator turned it off, and that memory needs an OpenAI key for embeddings,
+    so every chat turn logs failed OpenAI calls on an Anthropic-only install."""
+
+    def _chat(self, monkeypatch, enabled: bool) -> ChatInterface:
+        monkeypatch.setattr(chat_main.settings, "crew_memory_enabled", enabled)
+        monkeypatch.setattr(chat_main.settings, "anthropic_api_key", "sk-ant-test")
+        monkeypatch.setattr(ChatInterface, "_initialize_sellers", lambda self: None)
+        return ChatInterface()
+
+    def test_memory_off_when_disabled(self, monkeypatch):
+        assert not self._chat(monkeypatch, enabled=False)._chat_agent.memory
+
+    def test_memory_on_when_enabled(self, monkeypatch):
+        assert self._chat(monkeypatch, enabled=True)._chat_agent.memory
