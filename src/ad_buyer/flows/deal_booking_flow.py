@@ -133,9 +133,10 @@ def _brief_deal_type_preference(brief: dict[str, Any]) -> tuple[list[str] | None
 def build_default_orchestrator() -> MultiSellerOrchestrator:
     """Build the production MultiSellerOrchestrator from settings.
 
-    Registry discovery uses the same config-driven wiring as the MCP
-    server's registry client (real AAMP registry when AAMP_REGISTRY_URL is
-    set, legacy IAB server URL otherwise); per-seller DealsClients are
+    Registry discovery is config-driven (``create_booking_registry``): the
+    real AAMP registry when AAMP_REGISTRY_URL is set, otherwise the
+    operator's SELLER_ENDPOINTS, otherwise the legacy registry at
+    IAB_SERVER_URL; per-seller DealsClients are
     created for whichever seller URLs discovery returns.
 
     The orchestrator is wired to the global event bus singleton -- the
@@ -147,11 +148,11 @@ def build_default_orchestrator() -> MultiSellerOrchestrator:
     from ..clients.deals_client import DealsClient
     from ..config.settings import get_settings
     from ..events.bus import get_event_bus_sync
-    from ..registry import create_registry_client
+    from ..registry import create_booking_registry
 
     settings = get_settings()
     return MultiSellerOrchestrator(
-        registry_client=create_registry_client(settings),
+        registry_client=create_booking_registry(settings),
         deals_client_factory=lambda seller_url, **kwargs: DealsClient(seller_url, **kwargs),
         event_bus=get_event_bus_sync(),
         negotiation_config=NegotiationConfig.from_settings(settings),
