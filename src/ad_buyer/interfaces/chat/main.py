@@ -128,13 +128,22 @@ def _format_orchestration_result(result: Any) -> str:
                 if deal.pricing.final_cpm is not None
                 else "CPM on request"
             )
-            impressions = deal.terms.impressions or 0
+            impressions = deal.terms.impressions
+            volume = f"{impressions:,} impressions" if impressions else "open volume"
             lines.append(
                 f"  - Deal ID {deal.deal_id} (seller-issued) | quote {deal.quote_id} | "
-                f"{deal.deal_type} | {cpm} | {impressions:,} impressions"
+                f"{deal.deal_type} | {cpm} | {volume}"
             )
         lines.append(f"Total spend: ${selection.total_spend:,.2f}")
         lines.append(f"Remaining budget: ${selection.remaining_budget:,.2f}")
+        open_volume = sum(1 for d in selection.booked_deals if not d.terms.impressions)
+        if open_volume:
+            # No volume means no cost to check: the budget can't cap it.
+            lines.append(
+                f"Note: {open_volume} deal(s) have no fixed volume, so their spend "
+                "is not capped by the budget and is not included in the total above "
+                "(only any minimum spend is)."
+            )
     else:
         lines.append("No deals were booked.")
 
@@ -142,10 +151,11 @@ def _format_orchestration_result(result: Any) -> str:
     if pending:
         lines.append(f"Pending seller approval ({len(pending)}):")
         for entry in pending:
+            reserved = entry.get("reserved_spend") or 0.0
             lines.append(
                 f"  - quote {entry.get('quote_id')} | seller {entry.get('seller_id')} | "
-                f"approval {entry.get('approval_id') or 'n/a'}: the seller's operator must "
-                "approve before a Deal ID is issued"
+                f"approval {entry.get('approval_id') or 'n/a'} | reserves ${reserved:,.2f} "
+                "of the budget: the seller's operator must approve before a Deal ID is issued"
             )
 
     if selection.failed_bookings:

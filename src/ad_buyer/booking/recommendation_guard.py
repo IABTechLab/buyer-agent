@@ -13,7 +13,11 @@ the total fed to the spend ceiling -- it must cross THIS boundary:
 2. CLAMP numeric fields to deterministic bounds:
      * cpm         -> clamped to [0, max_cpm]   (campaign CPM ceiling)
      * cost        -> clamped to [0, max_cost]   (per-line budget ceiling)
-     * impressions -> clamped to >= 0
+     * impressions -> clamped to >= 0, and scaled down so cpm x impressions
+                      fits the line's cost (a missing cost is computed from
+                      cpm x impressions, bounded by max_cost). A line whose
+                      cost can't buy one impression is rejected, since 0
+                      impressions would book as an uncapped open-volume deal.
    An out-of-bounds LLM value is clamped down (or, if malformed, the item is
    rejected); it is never trusted as-is.
 
@@ -84,6 +88,59 @@ def _coerce_nonneg_int(value: object) -> int | None:
     return int(coerced)
 
 
+def _reconcile_volume(
+    cpm: float,
+    impressions: int,
+    cost: float,
+    bounds: RecommendationBounds,
+    channel: str,
+) -> tuple[float, int]:
+    """Make a line's cost and volume agree: cost >= cpm x impressions / 1000.
+
+    The flow books ``impressions`` against a budget of ``cost``, and the
+    orchestrator refuses a deal whose CPM x impressions exceeds its budget.
+    So a line whose volume costs more than its budget (cost clamped to the
+    channel budget, CPM clamped, or a low LLM cost) would book nothing.
+    Instead:
+
+    - a missing cost (0) is computed from CPM x impressions, bounded by the
+      channel budget;
+    - when the volume still costs more than the cost, impressions are
+      scaled down to what the cost buys at the line's CPM.
+
+    A line without a CPM or a volume can't be costed and is left as is.
+    Scaling can leave 0 impressions (cost below one impression's price); the
+    caller rejects that line.
+    """
+    if cpm <= 0 or impressions <= 0:
+        return cost, impressions
+
+    volume_cost = cpm * impressions / 1000.0
+    if cost <= 0:
+        cost = round(volume_cost, 2)
+        if bounds.max_cost is not None and cost > bounds.max_cost:
+            cost = bounds.max_cost
+        logger.info(
+            "Recommendation had no cost; costed at %.2f from cpm x impressions (channel=%s)",
+            cost,
+            channel,
+        )
+
+    if volume_cost > cost + 0.005:
+        scaled = math.floor(cost * 1000.0 / cpm)
+        logger.warning(
+            "Scaling recommendation impressions %d down to %d so cpm %.4f x volume "
+            "fits cost %.2f (channel=%s)",
+            impressions,
+            scaled,
+            cpm,
+            cost,
+            channel,
+        )
+        impressions = scaled
+    return cost, impressions
+
+
 def validate_and_clamp_recommendation(
     item: object,
     channel: str,
@@ -143,6 +200,20 @@ def validate_and_clamp_recommendation(
             channel,
         )
         cost = bounds.max_cost
+
+    requested_impressions = impressions
+    cost, impressions = _reconcile_volume(cpm, impressions, cost, bounds, channel)
+    if requested_impressions > 0 and impressions < 1:
+        # A quote with no volume books as open volume, which the budget
+        # doesn't cap: a line too small to buy one impression must not book.
+        logger.warning(
+            "Rejecting recommendation: cost %.2f doesn't buy one impression at cpm %.4f "
+            "(channel=%s)",
+            cost,
+            cpm,
+            channel,
+        )
+        return None
 
     try:
         return ProductRecommendation(
