@@ -145,10 +145,17 @@ async def execute_booking(
 
         if auto_approve:
             # same reason as kickoff -- offload sync work.
-            await asyncio.to_thread(flow.approve_all)
+            result = await asyncio.to_thread(flow.approve_all)
             _merge_flow_errors(job, flow)
             job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
-            job["status"] = "completed"
+            job["seller_pending_approvals"] = list(
+                getattr(flow.state, "seller_pending_approvals", None) or []
+            )
+            # Same mapping as the approve endpoints: a run where every
+            # booking is held is pending_seller_approval, not completed.
+            job["status"] = (
+                _job_status_from_result(result) if isinstance(result, dict) else "completed"
+            )
         else:
             job["status"] = "awaiting_approval"
             if not job["recommendations"]:
@@ -160,7 +167,7 @@ async def execute_booking(
                     "research produced no bookable recommendations; approval will book nothing"
                 )
 
-        job["progress"] = 1.0 if job["status"] == "completed" else 0.9
+        job["progress"] = 0.9 if job["status"] == "awaiting_approval" else 1.0
         job["updated_at"] = utc_now().isoformat()
         persist(job_id, job)
 
@@ -169,6 +176,16 @@ async def execute_booking(
         job["errors"].append(str(e))
         job["updated_at"] = utc_now().isoformat()
         persist(job_id, job)
+
+
+def _job_status_from_result(result: dict[str, Any]) -> str:
+    """Map a flow approval result to the booking job status."""
+    status = result.get("status")
+    if status == "success":
+        return "completed"
+    if status == "pending_seller_approval":
+        return "pending_seller_approval"
+    return "failed"
 
 
 async def approve(
@@ -187,8 +204,11 @@ async def approve(
     # approval (mirrors the kickoff path).
     _merge_flow_errors(job, flow)
 
-    job["status"] = "completed" if result.get("status") == "success" else "failed"
+    job["status"] = _job_status_from_result(result)
     job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
+    job["seller_pending_approvals"] = list(
+        getattr(flow.state, "seller_pending_approvals", None) or []
+    )
     # Refresh recommendations so pollers see live approved/rejected
     # statuses instead of the stale pending snapshot (main PR #87).
     job["recommendations"] = [r.model_dump(mode="json") for r in flow.state.pending_approvals]
@@ -221,8 +241,11 @@ async def approve_all(
     # approval (mirrors the kickoff path).
     _merge_flow_errors(job, flow)
 
-    job["status"] = "completed" if result.get("status") == "success" else "failed"
+    job["status"] = _job_status_from_result(result)
     job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
+    job["seller_pending_approvals"] = list(
+        getattr(flow.state, "seller_pending_approvals", None) or []
+    )
     # Refresh recommendations so pollers see live approved/rejected
     # statuses instead of the stale pending snapshot (main PR #87).
     job["recommendations"] = [r.model_dump(mode="json") for r in flow.state.pending_approvals]
@@ -230,4 +253,57 @@ async def approve_all(
     job["progress"] = 1.0
     persist(job_id, job)
 
+    return result
+
+
+RESUBMITTING = "resubmitting"
+
+
+def begin_resubmit(job: dict[str, Any]) -> tuple[int, str] | None:
+    """Claim ``job`` for a re-submit, or say why it can't be: ``(http_status, detail)``.
+
+    Call it and set the status without awaiting in between, so two
+    requests on one event loop can't both claim the job.
+    """
+    if job.get("status") == RESUBMITTING:
+        return 409, "A re-submit of this job's held bookings is already in progress."
+    if not job.get("seller_pending_approvals"):
+        return 400, (
+            f"Job has no bookings held for seller approval. Current status: {job['status']}"
+        )
+    if not job.get("_flow"):
+        return 500, "Flow state not available. Job may have expired."
+    job["_status_before_resubmit"] = job["status"]
+    job["status"] = RESUBMITTING
+    return None
+
+
+async def resubmit(
+    job_id: str,
+    job: dict[str, Any],
+    persist: Callable[[str, dict[str, Any]], None],
+) -> dict[str, Any]:
+    """Re-submit the bookings a seller is holding for approval.
+
+    The job must have been claimed with ``begin_resubmit``. Runs
+    ``DealBookingFlow.resubmit_seller_approvals`` (sync, it books through
+    the orchestrator) off the event loop, then updates the job the same
+    way the approve endpoints do. If the re-submit raises, the job goes
+    back to the status it had, so it can be re-submitted again.
+    """
+    flow = job["_flow"]
+    try:
+        result = await asyncio.to_thread(flow.resubmit_seller_approvals)
+    except Exception:
+        job["status"] = job.pop("_status_before_resubmit", "pending_seller_approval")
+        persist(job_id, job)
+        raise
+    job.pop("_status_before_resubmit", None)
+    _merge_flow_errors(job, flow)
+
+    job["status"] = _job_status_from_result(result)
+    job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
+    job["seller_pending_approvals"] = list(flow.state.seller_pending_approvals)
+    job["updated_at"] = utc_now().isoformat()
+    persist(job_id, job)
     return result

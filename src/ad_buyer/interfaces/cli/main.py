@@ -208,7 +208,8 @@ def book(
 
 def _show_booking_result(result: dict) -> None:
     """Display booking execution result."""
-    if result.get("status") == "success":
+    status = result.get("status")
+    if status == "success":
         console.print(
             Panel(
                 f"[green]Bookings Executed Successfully![/green]\n\n"
@@ -218,8 +219,26 @@ def _show_booking_result(result: dict) -> None:
                 title="Booking Complete",
             )
         )
+    elif status == "pending_seller_approval":
+        console.print(
+            Panel(
+                "[yellow]Waiting for seller approval.[/yellow] The seller is holding "
+                "these bookings for its operator; no Deal ID is issued until they "
+                "approve.",
+                title="Pending Seller Approval",
+            )
+        )
     else:
         console.print(f"[red]Booking failed:[/red] {result.get('error', 'Unknown error')}")
+
+    pending = result.get("pending_seller_approval") or []
+    if pending:
+        console.print(f"\n[yellow]Pending seller approval ({len(pending)}):[/yellow]")
+        for entry in pending:
+            console.print(
+                f"  - {entry.get('product_id', '')} | quote {entry.get('quote_id')} | "
+                f"approval {entry.get('approval_id') or 'n/a'}"
+            )
 
 
 @app.command()

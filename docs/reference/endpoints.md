@@ -6,7 +6,7 @@
 Routes registered on the FastAPI application
 (`ad_buyer.interfaces.api.main:app`), enumerated from the router table.
 
-**Total: 18 endpoints**
+**Total: 19 endpoints**
 
 | Method | Path | Handler |
 | --- | --- | --- |
@@ -21,6 +21,7 @@ Routes registered on the FastAPI application
 | `GET` | `/bookings/{job_id}` | `get_booking_status` |
 | `POST` | `/bookings/{job_id}/approve` | `approve_recommendations` |
 | `POST` | `/bookings/{job_id}/approve-all` | `approve_all_recommendations` |
+| `POST` | `/bookings/{job_id}/resubmit` | `resubmit_held_bookings` |
 | `GET` | `/events` | `list_events` |
 | `GET` | `/events/{event_id}` | `get_event` |
 | `GET` | `/health` | `health_check` |

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -44,7 +45,7 @@ from ..clients.capability_client import (
     CapabilityDiscoveryResult,
 )
 from ..clients.contract_mappers import _money_from_float
-from ..clients.deals_client import DealsClientError
+from ..clients.deals_client import DealBookingPendingApproval, DealsClientError
 from ..clients.sgp_client import SGPClient
 from ..events.models import Event, EventType
 from ..models.audience_plan import AudiencePlan, AudienceStrictness
@@ -102,6 +103,16 @@ def _failure_reason(
 # AudiencePlan carries parts the seller can't honor. Used by the retry-on-
 # rejection path in `select_and_book` to detect the structured rejection.
 _AUDIENCE_PLAN_UNSUPPORTED_CODE = "audience_plan_unsupported"
+
+# 409 codes an approval-gated seller returns when a re-submitted booking
+# will never succeed (seller-agent#156): stop re-submitting on these.
+_TERMINAL_BOOKING_REJECTIONS = frozenset(
+    {"booking_rejected", "proposal_rejected", "quote_already_booked"}
+)
+# Final rejections of a re-submitted held booking. ``quote_already_booked``
+# is not one: on a re-submit it means an earlier re-submit of this same
+# booking was booked (e.g. it timed out after the seller booked it).
+_TERMINAL_RESUBMIT_REJECTIONS = frozenset({"booking_rejected", "proposal_rejected"})
 
 
 class _SellerIncompatibleForCampaign(Exception):
@@ -381,6 +392,15 @@ class DealSelection:
             `degrade_plan_for_seller` fired during a retry-on-rejection.
             Keyed by quote_id; absent when the original plan booked
             cleanly. Surfaced into the audit-trail surface (proposal §13a).
+        pending_approvals: Bookings the seller is holding for operator
+            approval (HTTP 202 ``pending_approval``). Each entry carries
+            ``quote_id``, ``approval_id``, ``seller_id``, ``seller_url``,
+            ``reserved_spend`` and the seller's ``message``. They are not
+            deals yet: pass an entry to
+            ``MultiSellerOrchestrator.resubmit_pending_booking`` once the
+            seller has decided. Each one counts toward the deal count and
+            reserves its minimum spend, so an approval later can't take the
+            campaign past ``count`` or the budget.
     """
 
     booked_deals: list[DealResponse]
@@ -389,6 +409,7 @@ class DealSelection:
     remaining_budget: float
     incompatible_sellers: list[str] = field(default_factory=list)
     degradation_logs: dict[str, DegradationLog] = field(default_factory=dict)
+    pending_approvals: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -1770,11 +1791,13 @@ class MultiSellerOrchestrator:
         failed_bookings: list[dict[str, Any]] = []
         incompatible_sellers: list[str] = []
         degradation_logs: dict[str, DegradationLog] = {}
+        pending_approvals: list[dict[str, Any]] = []
         remaining_budget = budget
         total_spend = 0.0
 
         for nq in ranked_quotes:
-            if len(booked_deals) >= count:
+            # A held booking may still become a deal, so it takes a slot.
+            if len(booked_deals) + len(pending_approvals) >= count:
                 break
 
             # Skip if minimum spend exceeds remaining budget
@@ -1849,6 +1872,40 @@ class MultiSellerOrchestrator:
                     deal_cpm_display,
                 )
 
+            except DealBookingPendingApproval as pending:
+                # The seller holds the booking for its operator (HTTP 202).
+                # Not a failure and not a deal: keep it so the caller can
+                # re-submit once the seller decides, and reserve its spend.
+                reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                remaining_budget -= reserved
+                held_request = pending.booking_request or DealBookingRequest(
+                    quote_id=nq.quote_id, audience_plan=audience_plan
+                )
+                entry = {
+                    "quote_id": nq.quote_id,
+                    "approval_id": pending.approval_id,
+                    "seller_id": nq.seller_id,
+                    "seller_url": seller_url,
+                    "reserved_spend": reserved,
+                    "message": pending.message,
+                    # The seller's approval covers the terms it was asked
+                    # for, audience plan included (original or degraded):
+                    # a re-submission sends exactly this request.
+                    "booking_request": held_request.model_dump(mode="json", exclude_none=True),
+                }
+                if pending.degradation_log:
+                    entry["degradation_log"] = [
+                        e.model_dump(mode="json") if hasattr(e, "model_dump") else e
+                        for e in pending.degradation_log
+                    ]
+                pending_approvals.append(entry)
+                logger.info(
+                    "Booking of quote %s held by seller %s for approval %s",
+                    nq.quote_id,
+                    nq.seller_id,
+                    pending.approval_id or "(no id)",
+                )
+
             except _SellerIncompatibleForCampaign as exc:
                 # Audience-plan negotiation exhausted -- the seller stays in the
                 # ranked list for other campaigns but is marked incompatible
@@ -1891,7 +1948,97 @@ class MultiSellerOrchestrator:
             remaining_budget=remaining_budget,
             incompatible_sellers=incompatible_sellers,
             degradation_logs=degradation_logs,
+            pending_approvals=pending_approvals,
         )
+
+    async def resubmit_pending_booking(self, pending: dict[str, Any]) -> dict[str, Any]:
+        """Re-submit a booking the seller held for approval.
+
+        Call this after the seller's operator has had time to decide (on a
+        schedule or a trigger; this method does not wait). It re-posts the
+        request the seller is holding (``booking_request``: the same
+        ``quote_id`` and the same audience plan, original or degraded),
+        because the seller's approval covers those terms.
+
+        Every re-submit of one held booking carries the same idempotency
+        key (``resubmit_idempotency_key``, set on the entry the first time).
+        The seller doesn't record a held (202) answer under the key, so an
+        undecided booking is re-evaluated each time; once one re-submit is
+        booked, a repeat (after a timeout, or a concurrent request) replays
+        that deal instead of booking again or failing with
+        ``quote_already_booked``. The seller's answer is classified:
+
+        - ``booked``: the deal was issued (``deal`` holds the DealResponse).
+        - ``pending``: still awaiting the operator; try again later.
+        - ``already_booked``: 409 ``quote_already_booked`` that a replay
+          under the key didn't resolve: the quote was booked, but this
+          buyer can't see the deal yet. Keep it held and reconcile; never
+          treat it as a rejection.
+        - ``rejected``: 409 ``booking_rejected`` or ``proposal_rejected``.
+          Stop retrying.
+        - ``expired``: 410 ``quote_expired``. Stop retrying; re-quote.
+        - ``error``: any other failure (``error`` holds the message).
+
+        Args:
+            pending: An entry from ``DealSelection.pending_approvals``.
+
+        Returns:
+            Dict with ``status``, ``quote_id``, ``approval_id`` and, by
+            outcome, ``deal``, ``error_code`` or ``error``.
+        """
+        quote_id = pending["quote_id"]
+        outcome: dict[str, Any] = {
+            "quote_id": quote_id,
+            "approval_id": pending.get("approval_id", ""),
+        }
+        client = self._client_for_booking(pending["seller_url"])
+        held_request = pending.get("booking_request")
+        request = (
+            DealBookingRequest.model_validate(held_request)
+            if held_request
+            else DealBookingRequest(quote_id=quote_id)
+        )
+        # One key for every re-submit of this held booking (stored on the
+        # entry, so it survives across calls).
+        key = pending.setdefault("resubmit_idempotency_key", uuid.uuid4().hex)
+        try:
+            try:
+                deal = await client.book_deal(request, idempotency_key=key)
+            except DealsClientError as exc:
+                if not (exc.status_code == 409 and exc.error_code == "quote_already_booked"):
+                    raise
+                # Booked by a concurrent re-submit that hadn't recorded its
+                # key yet: one replay under the same key returns that deal.
+                deal = await client.book_deal(request, idempotency_key=key)
+        except DealBookingPendingApproval as still_pending:
+            outcome["status"] = "pending"
+            outcome["approval_id"] = still_pending.approval_id or outcome["approval_id"]
+            return outcome
+        except DealsClientError as exc:
+            if exc.status_code == 409 and exc.error_code == "quote_already_booked":
+                outcome.update(status="already_booked", error_code=exc.error_code)
+            elif exc.status_code == 409 and exc.error_code in _TERMINAL_RESUBMIT_REJECTIONS:
+                outcome.update(status="rejected", error_code=exc.error_code)
+            elif exc.status_code == 410 and exc.error_code == "quote_expired":
+                outcome.update(status="expired", error_code=exc.error_code)
+            else:
+                outcome.update(status="error", error_code=exc.error_code, error=str(exc))
+            return outcome
+
+        outcome.update(status="booked", deal=deal)
+        if pending.get("degradation_log"):
+            outcome["degradation_log"] = pending["degradation_log"]
+        await self._emit(
+            EventType.DEAL_BOOKED,
+            payload={
+                "deal_id": deal.deal_id,
+                "quote_id": quote_id,
+                "seller_id": pending.get("seller_id", ""),
+                "deal_type": deal.deal_type,
+                "final_cpm": deal.pricing.final_cpm,
+            },
+        )
+        return outcome
 
     # ------------------------------------------------------------------
     # Internal: retry-on-audience_plan_unsupported wrapper around book_deal
@@ -2002,6 +2149,11 @@ class MultiSellerOrchestrator:
         )
         try:
             deal = await client.book_deal(retry_request)
+        except DealBookingPendingApproval as held:
+            # Held on the degraded plan: the hold carries that request, and
+            # the log of what was degraded to get there.
+            held.degradation_log = list(degradation_log)
+            raise
         except DealsClientError as retry_exc:
             # The retry failed too. Per scope: mark seller incompatible for
             # this campaign so the higher-level error path can route around
@@ -2181,6 +2333,10 @@ class MultiSellerOrchestrator:
             # The retry path already decided incompatibility. Surface
             # unchanged so the caller marks the seller.
             raise
+        except DealBookingPendingApproval as held:
+            # Held: record the pre-flight drops ahead of any retry-time ones.
+            held.degradation_log = list(preflight_log) + list(held.degradation_log)
+            raise
 
         # The combined log: pre-flight drops first, then retry-time drops
         # (if any). This is what the caller surfaces as `degradation_logs`
@@ -2297,6 +2453,7 @@ class MultiSellerOrchestrator:
             payload={
                 "deals_booked": len(selection.booked_deals),
                 "deals_failed": len(selection.failed_bookings),
+                "deals_pending_approval": len(selection.pending_approvals),
                 "total_spend": selection.total_spend,
                 "remaining_budget": selection.remaining_budget,
             },
