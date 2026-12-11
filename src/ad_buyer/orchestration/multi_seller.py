@@ -343,6 +343,13 @@ class DealParams:
             enum in ``media_type``). Used by cross-seller product
             resolution's channel/ad-format fallback. When None,
             resolution falls back to ``media_type``.
+        allow_product_substitution: When False (the default), a quote for
+            a product other than ``product_id`` -- an equivalent found by
+            name or channel on a seller whose catalog lacks the approved
+            product -- is quoted and ranked but NOT booked: it is reported
+            in ``failed_bookings`` as ``product_substitution_requires_approval``
+            so the substitute can be re-approved. Set True only when the
+            caller has approved substitution.
         preferred_deal_types: The campaign brief's deal-type preference,
             most preferred first (e.g. ``["PG", "PD"]``). When set, each
             seller is quoted the first preferred type its resolved product
@@ -362,6 +369,7 @@ class DealParams:
     product_name: str | None = None
     channel: str | None = None
     preferred_deal_types: list[str] | None = None
+    allow_product_substitution: bool = False
 
 
 def _product_deal_types(product: Any) -> list[str]:
@@ -401,6 +409,23 @@ def _choose_deal_type(
         f"deal_type_not_supported: product {product_id!r} is sold as "
         f"{', '.join(sold)}; the brief asks for {', '.join(preferred)}"
     )
+
+
+def _is_unapproved_substitute(result: SellerQuoteResult, deal_params: DealParams) -> bool:
+    """Whether ``result``'s seller was asked to quote a product other than
+    the approved one, without the caller allowing substitution.
+
+    Decided by how the product was resolved, not by comparing IDs again:
+    only an ``exact_id`` match (the approved ID is in this seller's
+    catalog) is the approved product. A name or channel match is a
+    substitute, even when its ID looks like the approved one (``PROD-A``
+    on another seller is a different product from ``prod-a``).
+    """
+    if deal_params.allow_product_substitution or result.requested_product_id is None:
+        return False
+    if result.resolution_outcome is not None:
+        return result.resolution_outcome != "exact_id"
+    return result.requested_product_id != deal_params.product_id.strip()
 
 
 # The pricing MediaType a seller's product is sold as, from its catalog
@@ -453,6 +478,15 @@ class SellerQuoteResult:
         quote: The QuoteResponse if successful, None on failure.
         deal_type: The deal type that was requested.
         error: Error message if the request failed, None on success.
+        requested_product_id: The product the buyer asked THIS seller to
+            quote after cross-seller product resolution. Differs from the
+            approved ``DealParams.product_id`` when resolution substituted
+            an equivalent product. None when resolution did not run. A
+            negotiated re-quote carries its original quote's value.
+        resolution_outcome: How ``requested_product_id`` was resolved
+            (``exact_id``, ``name_match``, ``channel_match``); only
+            ``exact_id`` is the approved product. None when resolution did
+            not run. A negotiated re-quote carries its original quote's value.
     """
 
     seller_id: str
@@ -460,6 +494,8 @@ class SellerQuoteResult:
     quote: QuoteResponse | None
     deal_type: str
     error: str | None
+    requested_product_id: str | None = None
+    resolution_outcome: str | None = None
 
 
 @dataclass
@@ -1112,8 +1148,11 @@ class MultiSellerOrchestrator:
             )
 
         # Tier 1: the recommended ID is native to this seller's catalog.
+        # Surrounding spaces (an LLM artefact) are ignored; case is not:
+        # a "PROD-A" isn't "prod-a", and resolves as a substitute.
+        wanted_id = deal_params.product_id.strip()
         for product in products:
-            if product.id == deal_params.product_id:
+            if product.id == wanted_id:
                 return product, "exact_id", None, invalid_products
 
         # Tier 2: equivalent product by name (case-insensitive exact).
@@ -1277,6 +1316,8 @@ class MultiSellerOrchestrator:
             # recommended product onto THIS seller's catalog before quoting.
             # Without a catalog client factory, legacy passthrough applies.
             product_id = deal_params.product_id
+            resolved_for_seller: str | None = None
+            resolution_outcome: str | None = None
             resolved_product: Any | None = None
             if self._catalog_client_factory is not None:
                 (
@@ -1321,6 +1362,8 @@ class MultiSellerOrchestrator:
                         outcome,
                     )
                 product_id = resolved_id
+                resolved_for_seller = resolved_id
+                resolution_outcome = outcome
 
             # The seller's catalog says what the product is sold as: quote it
             # with that media type, and never quote linear TV as digital CPM.
@@ -1389,6 +1432,8 @@ class MultiSellerOrchestrator:
                     quote=quote,
                     deal_type=deal_type,
                     error=None,
+                    requested_product_id=resolved_for_seller,
+                    resolution_outcome=resolution_outcome,
                 )
 
             except TimeoutError:
@@ -1560,6 +1605,19 @@ class MultiSellerOrchestrator:
             cpm = nq.effective_cpm
             if cpm is None or cpm <= max_cpm or cpm > band_limit:
                 continue
+            if _is_unapproved_substitute(result, deal_params):
+                # It won't be booked without approval, so don't open a
+                # proposal the seller may accept (or queue for its
+                # operator) for a product the buyer never approved.
+                logger.info(
+                    "Not negotiating quote %s from seller %s: substitute product %s, "
+                    "not the approved %s",
+                    result.quote.quote_id,
+                    result.seller_id,
+                    result.requested_product_id,
+                    deal_params.product_id,
+                )
+                continue
 
             negotiated, record = await self._negotiate_quote(
                 seller_url=result.seller_url,
@@ -1569,6 +1627,8 @@ class MultiSellerOrchestrator:
                 # Negotiate (and re-quote) the deal type this seller was quoted.
                 deal_params=dataclasses.replace(deal_params, deal_type=result.deal_type),
                 max_cpm=max_cpm,
+                requested_product_id=result.requested_product_id,
+                resolution_outcome=result.resolution_outcome,
             )
             records.append(record)
             if negotiated is not None:
@@ -1585,6 +1645,8 @@ class MultiSellerOrchestrator:
         quote_cpm: float,
         deal_params: DealParams,
         max_cpm: float,
+        requested_product_id: str | None = None,
+        resolution_outcome: str | None = None,
     ) -> tuple[SellerQuoteResult | None, dict[str, Any]]:
         """Deterministically negotiate one above-ceiling quote.
 
@@ -1921,6 +1983,10 @@ class MultiSellerOrchestrator:
                 quote=requote,
                 deal_type=deal_params.deal_type,
                 error=None,
+                # The re-quote is for the product the original quote was
+                # for: keep it, so the substitute check sees it too.
+                requested_product_id=requested_product_id,
+                resolution_outcome=resolution_outcome,
             ),
             record,
         )
@@ -2692,6 +2758,67 @@ class MultiSellerOrchestrator:
     # End-to-end orchestration
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _hold_back_substitutes(
+        ranked: list[NormalizedQuote],
+        quote_results: list[SellerQuoteResult],
+        deal_params: DealParams,
+    ) -> tuple[list[NormalizedQuote], list[dict[str, Any]]]:
+        """Split ranked quotes into bookable ones and unapproved substitutes.
+
+        A seller is substituted when cross-seller product resolution asked
+        it to quote a product other than the approved
+        ``deal_params.product_id`` (matched by name or channel because its
+        catalog lacks the approved product). Every quote from that seller,
+        including a negotiated re-quote, is held back and returned as a
+        ``failed_bookings`` record describing the substitute, so a human can
+        approve it explicitly. With ``allow_product_substitution`` (or when
+        resolution did not run) everything stays bookable.
+        """
+        substituted: dict[str, str] = {
+            qr.seller_url: qr.requested_product_id
+            for qr in quote_results
+            if qr.requested_product_id is not None and _is_unapproved_substitute(qr, deal_params)
+        }
+        if not substituted:
+            return ranked, []
+        by_quote: dict[str, SellerQuoteResult] = {
+            qr.quote.quote_id: qr for qr in quote_results if qr.quote is not None
+        }
+        bookable: list[NormalizedQuote] = []
+        held: list[dict[str, Any]] = []
+        for nq in ranked:
+            qr = by_quote.get(nq.quote_id)
+            substitute = substituted.get(qr.seller_url) if qr is not None else None
+            if qr is None or substitute is None:
+                bookable.append(nq)
+                continue
+            name = qr.quote.product.name if qr.quote is not None else None
+            logger.info(
+                "Not booking quote %s: seller %s offered %s instead of the approved %s",
+                nq.quote_id,
+                nq.seller_id,
+                substitute,
+                deal_params.product_id,
+            )
+            held.append(
+                {
+                    "quote_id": nq.quote_id,
+                    "seller_id": nq.seller_id,
+                    "seller_url": qr.seller_url,
+                    "error": (
+                        f"substitute product {substitute!r} ({name}) instead of the "
+                        f"approved {deal_params.product_id!r}; needs approval before booking"
+                    ),
+                    "error_code": "product_substitution_requires_approval",
+                    "approved_product_id": deal_params.product_id,
+                    "substitute_product_id": substitute,
+                    "substitute_product_name": name,
+                    "substitute_cpm": nq.raw_cpm,
+                }
+            )
+        return bookable, held
+
     async def orchestrate(
         self,
         inventory_requirements: InventoryRequirements,
@@ -2781,22 +2908,30 @@ class MultiSellerOrchestrator:
             if qr.quote is not None:
                 quote_seller_map[qr.quote.quote_id] = qr.seller_url
 
+        # A substitute product was never approved: keep it out of booking
+        # and report it so the caller can ask for re-approval.
+        bookable, substitutions = self._hold_back_substitutes(ranked, quote_results, deal_params)
+
         # Stage 4: Select and book
         selection = await self.select_and_book(
-            ranked_quotes=ranked,
+            ranked_quotes=bookable,
             budget=budget,
             count=max_deals,
             quote_seller_map=quote_seller_map,
             audience_plan=deal_params.audience_plan,
             audience_strictness=inventory_requirements.audience_strictness,
         )
+        if substitutions:
+            selection.failed_bookings.extend(substitutions)
 
         # Emit campaign booking completed event
         await self._emit(
             EventType.CAMPAIGN_BOOKING_COMPLETED,
             payload={
                 "deals_booked": len(selection.booked_deals),
-                "deals_failed": len(selection.failed_bookings),
+                # A held substitute isn't a failed booking: it was never sent.
+                "deals_failed": len(selection.failed_bookings) - len(substitutions),
+                "substitutes_held": len(substitutions),
                 "deals_pending_approval": len(selection.pending_approvals),
                 "total_spend": selection.total_spend,
                 "remaining_budget": selection.remaining_budget,

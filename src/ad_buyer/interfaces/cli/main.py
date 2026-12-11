@@ -306,7 +306,10 @@ def _failure_reason(failure: dict) -> str:
         if not isinstance(d, dict):
             reasons.append(str(d))
             continue
-        reason = str(d.get("error") or d.get("error_code") or "unknown reason")
+        code, error = d.get("error_code"), d.get("error")
+        # Both when there are both: the code says what kind of failure it
+        # was (e.g. a substitute held for approval), the error says why.
+        reason = f"{code}: {error}" if code and error else str(error or code or "unknown reason")
         reasons.append(f"{d['seller_id']}: {reason}" if d.get("seller_id") else reason)
     return "; ".join(reasons) or "unknown reason"
 
