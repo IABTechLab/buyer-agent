@@ -170,6 +170,13 @@ class TestChatMediaTypeReachesWireAsSharedEnum:
         ("Mobile", "mobile", "digital"),
         ("Display", "display", "digital"),
         (" CTV ", "ctv", "ctv"),
+        # An empty value is "not given": the display default, not an error.
+        ("", "display", "digital"),
+        ("   ", "display", "digital"),
+        # Other words for CTV.
+        ("Connected TV", "ctv", "ctv"),
+        ("connected_tv", "ctv", "ctv"),
+        ("OTT", "ctv", "ctv"),
     ]
 
     @pytest.mark.asyncio

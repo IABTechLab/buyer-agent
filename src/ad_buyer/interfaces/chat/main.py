@@ -169,7 +169,7 @@ def _format_orchestration_result(result: Any) -> str:
 
 
 _MEDIA_TYPE_HELP = (
-    "Media type: display, video, mobile_app, native or ctv. Linear TV can't be "
+    "Media type: display (the default), video, mobile_app, native or ctv. Linear TV can't be "
     "booked from chat (it needs daypart, CPP and GRP terms)."
 )
 
@@ -181,6 +181,14 @@ _CHAT_MEDIA_TYPES: dict[str, str] = {
     "native": "digital",
 }
 _LINEAR_WORDS = frozenset({"linear", "linear_tv", "linear tv", "broadcast"})
+# Other words for a chat media type. An empty value (LLMs often send
+# ``""`` for "not given") means the default, display.
+_CHAT_MEDIA_ALIASES: dict[str, str] = {
+    "": "display",
+    "connected tv": "ctv",
+    "connected_tv": "ctv",
+    "ott": "ctv",
+}
 
 
 def _chat_media_type(media_type: str) -> tuple[str, str, str | None]:
@@ -188,10 +196,12 @@ def _chat_media_type(media_type: str) -> tuple[str, str, str | None]:
 
     Discovery speaks inventory vocabulary ("display", "mobile"); quotes and
     deals validate against the shared enum (digital | ctv | linear_tv).
-    Case and spaces don't matter. Linear TV and anything unknown are
-    refused with ``error`` rather than sent as ``digital``.
+    Case and spaces don't matter, and an empty value means display. Linear
+    TV and anything unknown are refused with ``error`` rather than sent as
+    ``digital``.
     """
     channel = " ".join((media_type or "").strip().lower().split())
+    channel = _CHAT_MEDIA_ALIASES.get(channel, channel)
     if channel in _LINEAR_WORDS:
         return (
             channel,
