@@ -539,3 +539,73 @@ class TestCliListsHeldBookings:
             [line],
         )
         assert out.index("DEAL-9") < out.index("Pending seller approval (1)")
+
+
+class TestConfirmedAfterTimeoutIsRecorded:
+    """#168's confirm path: a booking whose answer timed out and is confirmed
+    on the retry gets the same complete row as a direct booking."""
+
+    def test_confirmed_deal_gets_the_sellers_terms(self, store):
+        flow = _held_flow(store)
+        orch = flow._orchestrator
+
+        async def timed_out(inventory_requirements, deal_params, budget, max_deals=3):
+            quote = QuoteResponse(
+                quote_id="qt-1",
+                status="available",
+                product=ProductInfo(product_id="prod-ros", name="ROS"),
+                pricing=PricingInfo(base_cpm=8.0, final_cpm=6.8),
+                terms=TermsInfo(impressions=450_000),
+            )
+            return OrchestrationResult(
+                discovered_sellers=[],
+                quote_results=[
+                    SellerQuoteResult(
+                        seller_id="seller-1",
+                        seller_url=SELLER_URL,
+                        quote=quote,
+                        deal_type="PD",
+                        error=None,
+                    )
+                ],
+                ranked_quotes=[],
+                selection=DealSelection(
+                    booked_deals=[],
+                    failed_bookings=[],
+                    total_spend=0.0,
+                    remaining_budget=0.0,
+                    unconfirmed_bookings=[
+                        {
+                            "quote_id": "qt-1",
+                            "seller_id": "publisher-own-id",  # the quote's, not the registry's
+                            "seller_url": SELLER_URL,
+                            "idempotency_key": "k-1",
+                            "booking_request": {"quote_id": "qt-1"},
+                            "reserved_spend": 0.0,
+                            "error": "timeout",
+                        }
+                    ],
+                ),
+            )
+
+        orch.orchestrate.side_effect = timed_out
+        flow.approve_all()
+        [row] = store.list_deals()
+        assert row["seller_deal_id"] is None  # not confirmed yet
+        assert row["status"] == "booking"  # outcome unknown, not terminal "failed"
+
+        orch.confirm_unconfirmed_booking.return_value = {"status": "unknown", "error": "t"}
+        flow.approve_all()  # still no answer: stays "booking"
+        assert store.list_deals()[0]["status"] == "booking"
+
+        orch.confirm_unconfirmed_booking.return_value = {"status": "booked", "deal": _deal()}
+        flow.approve_all()
+
+        [row] = store.list_deals()
+        assert row["status"] == "booked"
+        assert row["seller_url"] == SELLER_URL
+        assert row["seller_deal_id"] == "SELLER-DEAL-1"
+        assert row["seller_id"] == "seller-1"
+        assert row["price"] == 6.8
+        assert flow.state.booked_lines[0].seller_id == "seller-1"
+        assert orch.orchestrate.call_count == 1  # confirmed, never re-quoted

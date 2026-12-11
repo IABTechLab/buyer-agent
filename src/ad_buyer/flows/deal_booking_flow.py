@@ -1215,7 +1215,11 @@ class DealBookingFlow(Flow[BookingState]):
             }
         )
         if store_deal_id:
-            self._persist_deal_status(store_deal_id, "failed")
+            # Not "failed": the seller may have booked it, and failed is
+            # terminal, so the retry that confirms the deal couldn't record
+            # it as booked. "booking" (outcome unknown) moves on to booked
+            # or failed once the retry knows.
+            self._persist_deal_status(store_deal_id, "booking")
 
     def _confirm_unconfirmed(
         self,
@@ -1251,7 +1255,11 @@ class DealBookingFlow(Flow[BookingState]):
             if status == "booked":
                 del self.state.unconfirmed_bookings[rec.product_id]
                 self._record_seller_deal(
-                    rec, outcome["deal"], entry.get("seller_id"), store_deal_id
+                    rec,
+                    outcome["deal"],
+                    entry.get("registry_seller_id") or entry.get("seller_id"),
+                    store_deal_id,
+                    seller_url=entry.get("seller_url"),
                 )
             elif status == "held":
                 del self.state.unconfirmed_bookings[rec.product_id]
@@ -1261,6 +1269,7 @@ class DealBookingFlow(Flow[BookingState]):
                         "quote_id": entry.get("quote_id"),
                         "approval_id": outcome.get("approval_id", ""),
                         "seller_id": entry.get("seller_id"),
+                        "registry_seller_id": entry.get("registry_seller_id"),
                         "seller_url": entry.get("seller_url"),
                         "reserved_spend": entry.get("reserved_spend", 0.0),
                         "message": outcome.get("message", ""),
@@ -1539,7 +1548,11 @@ class DealBookingFlow(Flow[BookingState]):
             if not booked_deals and unconfirmed:
                 # No answer came back: the seller may have booked. Keep the
                 # request + key so a retry confirms it, never re-quotes.
-                entry = {"product_id": rec.product_id, **unconfirmed[0]}
+                entry = {
+                    "product_id": rec.product_id,
+                    **unconfirmed[0],
+                    "registry_seller_id": registry_ids.get(unconfirmed[0].get("quote_id") or ""),
+                }
                 self.state.unconfirmed_bookings[rec.product_id] = entry
                 self._fail_unconfirmed(rec, entry, failed_bookings, store_deal_id)
                 continue
