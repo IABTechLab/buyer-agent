@@ -358,7 +358,7 @@ Provide specific, actionable recommendations based on user requirements.""",
             ),
             tools=self._tools,
             verbose=False,
-            memory=True,
+            memory=settings.crew_memory_enabled,
         )
 
     def _initialize_sellers(self) -> None:
