@@ -411,24 +411,21 @@ def _choose_deal_type(
     )
 
 
-def _same_product_id(a: str, b: str) -> bool:
-    """Whether two product IDs name the same product.
-
-    Surrounding spaces and case are ignored: an approved ``"prod-1 "`` (an
-    LLM artefact) that resolves to ``prod-1`` is the approved product, not
-    a substitute.
-    """
-    return a.strip().casefold() == b.strip().casefold()
-
-
 def _is_unapproved_substitute(result: SellerQuoteResult, deal_params: DealParams) -> bool:
     """Whether ``result``'s seller was asked to quote a product other than
-    the approved one, without the caller allowing substitution."""
-    return (
-        not deal_params.allow_product_substitution
-        and result.requested_product_id is not None
-        and not _same_product_id(result.requested_product_id, deal_params.product_id)
-    )
+    the approved one, without the caller allowing substitution.
+
+    Decided by how the product was resolved, not by comparing IDs again:
+    only an ``exact_id`` match (the approved ID is in this seller's
+    catalog) is the approved product. A name or channel match is a
+    substitute, even when its ID looks like the approved one (``PROD-A``
+    on another seller is a different product from ``prod-a``).
+    """
+    if deal_params.allow_product_substitution or result.requested_product_id is None:
+        return False
+    if result.resolution_outcome is not None:
+        return result.resolution_outcome != "exact_id"
+    return result.requested_product_id != deal_params.product_id.strip()
 
 
 # The pricing MediaType a seller's product is sold as, from its catalog
@@ -486,6 +483,10 @@ class SellerQuoteResult:
             approved ``DealParams.product_id`` when resolution substituted
             an equivalent product. None when resolution did not run. A
             negotiated re-quote carries its original quote's value.
+        resolution_outcome: How ``requested_product_id`` was resolved
+            (``exact_id``, ``name_match``, ``channel_match``); only
+            ``exact_id`` is the approved product. None when resolution did
+            not run. A negotiated re-quote carries its original quote's value.
     """
 
     seller_id: str
@@ -494,6 +495,7 @@ class SellerQuoteResult:
     deal_type: str
     error: str | None
     requested_product_id: str | None = None
+    resolution_outcome: str | None = None
 
 
 @dataclass
@@ -1146,8 +1148,11 @@ class MultiSellerOrchestrator:
             )
 
         # Tier 1: the recommended ID is native to this seller's catalog.
+        # Surrounding spaces (an LLM artefact) are ignored; case is not:
+        # a "PROD-A" isn't "prod-a", and resolves as a substitute.
+        wanted_id = deal_params.product_id.strip()
         for product in products:
-            if product.id == deal_params.product_id:
+            if product.id == wanted_id:
                 return product, "exact_id", None, invalid_products
 
         # Tier 2: equivalent product by name (case-insensitive exact).
@@ -1312,6 +1317,7 @@ class MultiSellerOrchestrator:
             # Without a catalog client factory, legacy passthrough applies.
             product_id = deal_params.product_id
             resolved_for_seller: str | None = None
+            resolution_outcome: str | None = None
             resolved_product: Any | None = None
             if self._catalog_client_factory is not None:
                 (
@@ -1357,6 +1363,7 @@ class MultiSellerOrchestrator:
                     )
                 product_id = resolved_id
                 resolved_for_seller = resolved_id
+                resolution_outcome = outcome
 
             # The seller's catalog says what the product is sold as: quote it
             # with that media type, and never quote linear TV as digital CPM.
@@ -1426,6 +1433,7 @@ class MultiSellerOrchestrator:
                     deal_type=deal_type,
                     error=None,
                     requested_product_id=resolved_for_seller,
+                    resolution_outcome=resolution_outcome,
                 )
 
             except TimeoutError:
@@ -1620,6 +1628,7 @@ class MultiSellerOrchestrator:
                 deal_params=dataclasses.replace(deal_params, deal_type=result.deal_type),
                 max_cpm=max_cpm,
                 requested_product_id=result.requested_product_id,
+                resolution_outcome=result.resolution_outcome,
             )
             records.append(record)
             if negotiated is not None:
@@ -1637,6 +1646,7 @@ class MultiSellerOrchestrator:
         deal_params: DealParams,
         max_cpm: float,
         requested_product_id: str | None = None,
+        resolution_outcome: str | None = None,
     ) -> tuple[SellerQuoteResult | None, dict[str, Any]]:
         """Deterministically negotiate one above-ceiling quote.
 
@@ -1976,6 +1986,7 @@ class MultiSellerOrchestrator:
                 # The re-quote is for the product the original quote was
                 # for: keep it, so the substitute check sees it too.
                 requested_product_id=requested_product_id,
+                resolution_outcome=resolution_outcome,
             ),
             record,
         )
