@@ -10,6 +10,7 @@ The bookings endpoints manage the full campaign booking lifecycle --- from brief
 pending --> running --> awaiting_approval --> approving --> completed
                    \-> failed                           \-> partially_booked --(retry)--> approving
                                                        \-> failed ----------(retry)--> approving
+                                                       \-> pending_seller_approval --(resubmit)--> resubmitting
 ```
 
 | Status | Meaning |
@@ -17,10 +18,16 @@ pending --> running --> awaiting_approval --> approving --> completed
 | `pending` | Job created, background flow starting |
 | `running` | Budget allocation, inventory research, and negotiation (if eligible) in progress |
 | `awaiting_approval` | Recommendations ready for human review |
-| `approving` | An approval is booking the approved lines; another approval on the job gets `409` until it finishes |
+| `approving` | An approval is booking the approved lines; another approval or re-submit on the job gets `409` until it finishes |
+| `pending_seller_approval` | Nothing booked yet, and a seller is holding at least one booking for its operator; finish it with `POST /bookings/{job_id}/resubmit` |
+| `resubmitting` | A re-submit of the held bookings is running; another approval or re-submit gets `409` until it finishes |
 | `completed` | Deals booked (or no recommendations approved) |
 | `partially_booked` | An approval booked some lines and some failed; approve again to retry the failed lines |
-| `failed` | An error occurred during the flow. If it happened during an approval, approve again to retry |
+| `failed` | An error occurred during the flow. If it happened during an approval or a re-submit, approve (or re-submit) again to retry |
+
+A retried approval books only the lines that are neither booked nor held by a seller. A held line is re-submitted, never re-quoted, and its cost counts against the budget like a booked line's.
+
+If an approval or a re-submit raises, the endpoint still answers HTTP `200`, with `{"status": "failed", "job_status": "failed", "error": "..."}`. The error is added to the job's `errors`, and the job can be approved (or re-submitted) again. If the request is cancelled while booking (the client disconnects, the server shuts down), the booking still finishes and its outcome is recorded, so the job never stays `approving` or `resubmitting`.
 
 !!! info "Negotiation During the Running Phase"
     During the `running` phase, the buyer agent may negotiate pricing with the seller for eligible buyer tiers (Agency and Advertiser). The `kpis.target_cpm` field in the campaign brief can drive negotiation behavior by setting the buyer's target price. See the [Negotiation Guide](../guides/negotiation.md) for details.
@@ -50,6 +57,7 @@ Start a new booking workflow. The flow runs in the background; poll `GET /bookin
 | `target_audience` | `object` | yes | Audience targeting specification |
 | `kpis` | `object` | no | Key performance indicators |
 | `channels` | `list[string]` | no | Preferred channels (e.g. `branding`, `ctv`, `mobile_app`, `performance`) |
+| `deal_types` | `list[string]` | no | Preferred deal types, most preferred first: `PG`, `PD` or `PA` (e.g. `["PG"]` to buy display as programmatic guaranteed). Case-insensitive; a single string is accepted. Each seller is quoted the first of these its product is sold as (the catalog's `deal_types`); a seller whose product sells none of them is skipped with `deal_type_not_supported`, and that reason is reported on the line if nothing books. Omit to use the per-channel defaults |
 
 ### Response --- `BookingResponse`
 
@@ -111,7 +119,7 @@ curl http://localhost:8001/bookings/a1b2c3d4-5678-90ab-cdef-1234567890ab
 
 ## POST /bookings/{job_id}/approve
 
-Approve specific product recommendations for booking. Valid when the job status is `awaiting_approval`, or to retry an approval that ended `failed` or `partially_booked`. Lines already booked by an earlier approval are not booked again. A line whose booking got no answer is confirmed, not re-quoted (see `approve-all`).
+Approve specific product recommendations for booking. Valid when the job status is `awaiting_approval`, or to retry an approval that left a line failed (`failed`, `partially_booked`, or `pending_seller_approval` with a failed line). Lines already booked by an earlier approval are not booked again. A line whose booking got no answer is confirmed, not re-quoted (see `approve-all`).
 
 ### Request Body --- `ApprovalRequest`
 
@@ -124,11 +132,12 @@ Approve specific product recommendations for booking. Valid when the job status 
 | Field | Type | Description |
 |-------|------|-------------|
 | `status` | `string` | `success` or `failed` |
-| `job_status` | `string` | The job's status after this approval: `completed`, `partially_booked` or `failed` |
+| `job_status` | `string` | The job's status after this approval: `completed`, `partially_booked`, `pending_seller_approval` or `failed` |
 | `approved_count` | `int` | Number of products approved |
 | `booked` | `int` | Number of line items booked on the job so far |
 | `booked_now` | `int` | Number of line items booked by this call |
 | `failed` | `list[object]` | Lines this call could not book, with the reason |
+| `pending_seller_approval` | `list[object]` | Bookings a seller is holding for its operator |
 | `total_cost` | `float` | Total cost of booked items |
 
 ### Example
@@ -143,19 +152,20 @@ curl -X POST http://localhost:8001/bookings/a1b2c3d4-.../approve \
 
 ## POST /bookings/{job_id}/approve-all
 
-Approve all pending recommendations for booking. Valid when the job status is `awaiting_approval`, or to retry an approval that ended `failed` or `partially_booked`. Lines already booked by an earlier approval are not booked again.
+Approve all pending recommendations for booking. Valid when the job status is `awaiting_approval`, or to retry an approval that left a line failed (`failed`, `partially_booked`, or `pending_seller_approval` with a failed line). Lines already booked by an earlier approval are not booked again.
 
-A line whose booking got no answer from the seller (every attempt timed out, or a gateway error) is reported in `failed` with `error_code: "booking_outcome_unknown"`: the seller may have booked it. A retry does not re-quote that line. It re-sends the same booking with the same idempotency key, so the seller returns the deal it booked (or books it now). If the seller answers that the quote is already booked but can't return the deal, the line stays failed and must be reconciled with the seller; it is never booked a second time.
+A line whose booking got no answer from the seller (every attempt timed out, or a gateway error) is reported in `failed` with `error_code: "booking_outcome_unknown"`: the seller may have booked it. A retry does not re-quote that line. It re-sends the same booking with the same idempotency key, so the seller returns the deal it booked (or books it now). If the seller answers that the quote is already booked but can't return the deal, the line stays failed and must be reconciled with the seller; it is never booked a second time. If the seller now holds that booking for its operator, the line becomes a held booking, re-submitted like any other.
 
 ### Response
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `status` | `string` | `success` or `failed` |
-| `job_status` | `string` | The job's status after this approval: `completed`, `partially_booked` or `failed` |
+| `job_status` | `string` | The job's status after this approval: `completed`, `partially_booked`, `pending_seller_approval` or `failed` |
 | `booked` | `int` | Number of line items booked on the job so far |
 | `booked_now` | `int` | Number of line items booked by this call |
 | `failed` | `list[object]` | Lines this call could not book, with the reason |
+| `pending_seller_approval` | `list[object]` | Bookings a seller is holding for its operator |
 | `total_impressions` | `int` | Total impressions across booked lines |
 | `total_cost` | `float` | Total cost of booked items |
 
@@ -213,11 +223,13 @@ All booking endpoints return structured error responses with an HTTP status code
 | `GET /bookings/{job_id}` | `404` | `not_found` | No booking job exists with the given ID |
 | `POST /bookings/{job_id}/approve` | `404` | `not_found` | No booking job exists with the given ID |
 | `POST /bookings/{job_id}/approve` | `400` | `detail`: "Job is not awaiting approval. Current status: …" | Job is not `awaiting_approval`, and not a `failed` or `partially_booked` approval that can be retried |
-| `POST /bookings/{job_id}/approve` | `409` | `detail`: "An approval for this job is already in progress" | An approval for this job is already running (status `approving`) |
+| `POST /bookings/{job_id}/approve` | `409` | `detail`: "An approval for this job is already in progress" (or "A re-submit of this job's held bookings is already in progress") | An approval or a re-submit is already running on this job (status `approving` or `resubmitting`) |
 | `POST /bookings/{job_id}/approve` | `400` | `invalid_products` | None of the submitted product IDs match pending recommendations |
 | `POST /bookings/{job_id}/approve-all` | `404` | `not_found` | No booking job exists with the given ID |
 | `POST /bookings/{job_id}/approve-all` | `400` | `detail`: "Job is not awaiting approval. Current status: …" | Job is not `awaiting_approval`, and not a `failed` or `partially_booked` approval that can be retried |
-| `POST /bookings/{job_id}/approve-all` | `409` | `detail`: "An approval for this job is already in progress" | An approval for this job is already running (status `approving`) |
+| `POST /bookings/{job_id}/approve-all` | `409` | `detail`: "An approval for this job is already in progress" (or "A re-submit of this job's held bookings is already in progress") | An approval or a re-submit is already running on this job (status `approving` or `resubmitting`) |
+| `POST /bookings/{job_id}/resubmit` | `400` | `detail`: "Job has no bookings held for seller approval. Current status: …" | Nothing is held on this job |
+| `POST /bookings/{job_id}/resubmit` | `409` | `detail`: "A re-submit of this job's held bookings is already in progress" (or "An approval for this job is already in progress") | An approval or a re-submit is already running on this job |
 | `GET /bookings` | `422` | `validation_error` | Invalid query parameter value (e.g., non-integer `limit`) |
 | *any* | `500` | `internal_error` | Unexpected server error during booking flow execution |
 

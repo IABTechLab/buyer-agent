@@ -30,7 +30,9 @@ Reference: Campaign Automation Strategic Plan, Section 7.2
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -44,7 +46,11 @@ from ..clients.capability_client import (
     CapabilityDiscoveryResult,
 )
 from ..clients.contract_mappers import _money_from_float
-from ..clients.deals_client import DealBookingOutcomeUnknown, DealsClientError
+from ..clients.deals_client import (
+    DealBookingOutcomeUnknown,
+    DealBookingPendingApproval,
+    DealsClientError,
+)
 from ..clients.sgp_client import SGPClient
 from ..events.models import Event, EventType
 from ..models.audience_plan import AudiencePlan, AudienceStrictness
@@ -102,6 +108,16 @@ def _failure_reason(
 # AudiencePlan carries parts the seller can't honor. Used by the retry-on-
 # rejection path in `select_and_book` to detect the structured rejection.
 _AUDIENCE_PLAN_UNSUPPORTED_CODE = "audience_plan_unsupported"
+
+# 409 codes an approval-gated seller returns when a re-submitted booking
+# will never succeed (seller-agent#156): stop re-submitting on these.
+_TERMINAL_BOOKING_REJECTIONS = frozenset(
+    {"booking_rejected", "proposal_rejected", "quote_already_booked"}
+)
+# Final rejections of a re-submitted held booking. ``quote_already_booked``
+# is not one: on a re-submit it means an earlier re-submit of this same
+# booking was booked (e.g. it timed out after the seller booked it).
+_TERMINAL_RESUBMIT_REJECTIONS = frozenset({"booking_rejected", "proposal_rejected"})
 
 
 class _SellerIncompatibleForCampaign(Exception):
@@ -327,6 +343,12 @@ class DealParams:
             enum in ``media_type``). Used by cross-seller product
             resolution's channel/ad-format fallback. When None,
             resolution falls back to ``media_type``.
+        preferred_deal_types: The campaign brief's deal-type preference,
+            most preferred first (e.g. ``["PG", "PD"]``). When set, each
+            seller is quoted the first preferred type its resolved product
+            sells (the catalog's ``ext.deal_types``), and a seller whose
+            product sells none of them is skipped with a
+            ``deal_type_not_supported`` error. None keeps ``deal_type``.
     """
 
     product_id: str
@@ -339,6 +361,46 @@ class DealParams:
     audience_plan: AudiencePlan | None = None
     product_name: str | None = None
     channel: str | None = None
+    preferred_deal_types: list[str] | None = None
+
+
+def _product_deal_types(product: Any) -> list[str]:
+    """Deal types a catalog product is sold as (``ext.deal_types``), upper-cased.
+
+    Empty when the seller doesn't say, so the caller can't check.
+    """
+    ext = getattr(product, "ext", None) or {}
+    raw = ext.get("deal_types") if isinstance(ext, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [str(v).strip().upper() for v in raw if isinstance(v, str) and v.strip()]
+
+
+def _choose_deal_type(
+    deal_params: DealParams, product: Any | None
+) -> tuple[str | None, str | None]:
+    """Pick the deal type to quote one seller: ``(deal_type, error)``.
+
+    Without a brief preference, ``deal_params.deal_type`` is used as before.
+    With one, the first preferred type the resolved product is sold as
+    wins; if it sells none of them, ``deal_type`` is None and ``error``
+    says why. When the product's deal types are unknown (no catalog, or
+    the seller doesn't list them) the most preferred type is used.
+    """
+    preferred = deal_params.preferred_deal_types
+    if not preferred:
+        return deal_params.deal_type, None
+    sold = _product_deal_types(product) if product is not None else []
+    if not sold:
+        return preferred[0], None
+    for deal_type in preferred:
+        if deal_type in sold:
+            return deal_type, None
+    product_id = getattr(product, "id", None) or deal_params.product_id
+    return None, (
+        f"deal_type_not_supported: product {product_id!r} is sold as "
+        f"{', '.join(sold)}; the brief asks for {', '.join(preferred)}"
+    )
 
 
 @dataclass
@@ -387,6 +449,15 @@ class DealSelection:
             ``confirm_unconfirmed_booking`` can replay it; re-quoting
             instead could book a second deal. Each takes a deal slot and
             reserves its minimum spend, like a booked deal.
+        pending_approvals: Bookings the seller is holding for operator
+            approval (HTTP 202 ``pending_approval``). Each entry carries
+            ``quote_id``, ``approval_id``, ``seller_id``, ``seller_url``,
+            ``reserved_spend`` and the seller's ``message``. They are not
+            deals yet: pass an entry to
+            ``MultiSellerOrchestrator.resubmit_pending_booking`` once the
+            seller has decided. Each one counts toward the deal count and
+            reserves its minimum spend, so an approval later can't take the
+            campaign past ``count`` or the budget.
     """
 
     booked_deals: list[DealResponse]
@@ -396,6 +467,7 @@ class DealSelection:
     incompatible_sellers: list[str] = field(default_factory=list)
     degradation_logs: dict[str, DegradationLog] = field(default_factory=dict)
     unconfirmed_bookings: list[dict[str, Any]] = field(default_factory=list)
+    pending_approvals: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -913,6 +985,19 @@ class MultiSellerOrchestrator:
         seller: AgentCard,
         deal_params: DealParams,
     ) -> tuple[str | None, str, str | None, list[dict[str, Any]]]:
+        """Resolve the recommended product onto ONE seller's catalog (id only).
+
+        See ``_resolve_catalog_product``; this returns the product's id in
+        place of the product.
+        """
+        product, outcome, error, invalid = await self._resolve_catalog_product(seller, deal_params)
+        return (product.id if product is not None else None), outcome, error, invalid
+
+    async def _resolve_catalog_product(
+        self,
+        seller: AgentCard,
+        deal_params: DealParams,
+    ) -> tuple[Any | None, str, str | None, list[dict[str, Any]]]:
         """Resolve the recommended product onto ONE seller's own catalog.
 
         Invariant enforced: a product ID is only ever sent to the seller
@@ -940,8 +1025,8 @@ class MultiSellerOrchestrator:
         ``catalog_error`` carrying the per-product reasons.
 
         Returns:
-            (resolved_product_id, outcome, error, invalid_products).
-            ``resolved_product_id`` is None when the seller must be
+            (resolved_product, outcome, error, invalid_products).
+            ``resolved_product`` is None when the seller must be
             skipped; ``error`` then holds a ``product_not_resolvable: ...``
             message for the SellerQuoteResult. ``outcome`` is one of
             "exact_id" / "name_match" / "channel_match" / "unresolved" /
@@ -992,7 +1077,7 @@ class MultiSellerOrchestrator:
         # Tier 1: the recommended ID is native to this seller's catalog.
         for product in products:
             if product.id == deal_params.product_id:
-                return product.id, "exact_id", None, invalid_products
+                return product, "exact_id", None, invalid_products
 
         # Tier 2: equivalent product by name (case-insensitive exact).
         if deal_params.product_name:
@@ -1002,7 +1087,7 @@ class MultiSellerOrchestrator:
                 key=lambda p: p.id or "",
             )
             if named:
-                return named[0].id, "name_match", None, invalid_products
+                return named[0], "name_match", None, invalid_products
 
         # Tier 3: equivalent product by channel/ad-format. Both sides are
         # normalized through the shared alias table so the buyer's channel
@@ -1021,7 +1106,7 @@ class MultiSellerOrchestrator:
             # Deterministic, buyer-favorable pick: cheapest declared price
             # first (unpriced/on-request products sort last), then by id.
             candidates.sort(key=lambda p: (p.base_price <= 0, p.base_price, p.id or ""))
-            return candidates[0].id, "channel_match", None, invalid_products
+            return candidates[0], "channel_match", None, invalid_products
 
         return (
             None,
@@ -1035,6 +1120,96 @@ class MultiSellerOrchestrator:
     # ------------------------------------------------------------------
     # Stage 2: Request quotes in parallel
     # ------------------------------------------------------------------
+
+    async def _guard_target_overpay(
+        self,
+        client: Any,
+        quote_request: QuoteRequest,
+        quote: QuoteResponse,
+        seller_id: str,
+    ) -> QuoteResponse:
+        """Never pay the buyer's target when the seller's own price is lower.
+
+        A seller may adopt an "acceptable" ``target_cpm`` as the quoted
+        price even when its own tier price is lower (seller-agent
+        ``quote_service``), so a target above the tier price makes the buyer
+        overpay. When the quote comes back AT the target, re-quote without
+        it and keep the cheaper quote. A failed re-quote keeps the original.
+        """
+        target = quote_request.target_cpm
+        quoted = quote.pricing.final_cpm
+        if target is None or quoted is None:
+            return quote
+        quoted_money, target_money = _money_from_float(quoted), _money_from_float(target)
+        if (
+            quoted_money is None
+            or target_money is None
+            or quoted_money.amount_micros != target_money.amount_micros
+        ):
+            return quote
+        try:
+            untargeted = await asyncio.wait_for(
+                client.request_quote(quote_request.model_copy(update={"target_cpm": None})),
+                timeout=self._quote_timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - the targeted quote stands
+            logger.info(
+                "Seller %s: untargeted re-quote failed (%s); keeping %.2f",
+                seller_id,
+                exc,
+                quoted,
+            )
+            return quote
+        own_price = untargeted.pricing.final_cpm
+        if own_price is not None and own_price < quoted:
+            logger.info(
+                "Seller %s quoted the buyer's target %.2f but its own price is %.2f; "
+                "using the lower quote %s",
+                seller_id,
+                quoted,
+                own_price,
+                untargeted.quote_id,
+            )
+            return untargeted
+        return quote
+
+    async def _quote_pg_once(
+        self,
+        client: Any,
+        quote_request: QuoteRequest,
+        product: Any | None,
+    ) -> QuoteResponse:
+        """Send ONE PG quote: with the target only if it can lower the price.
+
+        A PG quote reserves the seller's capacity (seller-agent#159), so a
+        second PG quote for the same volume holds it twice and can be refused
+        for capacity (``insufficient_avails`` / ``pg_hold_limit_exceeded``).
+        So PG sends exactly one quote, and the seller's catalog decides
+        whether it carries the target:
+
+        - **Target at or above the product's list price** (catalog
+          ``base_price``): the seller can't use it to lower its price, only
+          to raise it, so the quote is sent without it.
+        - **Target below list, or no list price known** (no catalog entry,
+          unpriced product): the quote carries the target, as before, so a
+          target the seller accepts still lowers the price.
+
+        What's left: a target between the buyer's tier price and list can
+        still be adopted above the tier price; that overpay is at most the
+        tier discount.
+        """
+        list_price = getattr(product, "base_price", None) if product is not None else None
+        list_money = _money_from_float(list_price) if list_price and list_price > 0 else None
+        target_money = _money_from_float(quote_request.target_cpm)
+        if (
+            list_money is not None
+            and target_money is not None
+            and target_money.amount_micros >= list_money.amount_micros
+        ):
+            quote_request = quote_request.model_copy(update={"target_cpm": None})
+        return await asyncio.wait_for(
+            client.request_quote(quote_request), timeout=self._quote_timeout
+        )
 
     async def request_quotes_parallel(
         self,
@@ -1065,13 +1240,15 @@ class MultiSellerOrchestrator:
             # recommended product onto THIS seller's catalog before quoting.
             # Without a catalog client factory, legacy passthrough applies.
             product_id = deal_params.product_id
+            resolved_product: Any | None = None
             if self._catalog_client_factory is not None:
                 (
-                    resolved_id,
+                    resolved_product,
                     outcome,
                     resolve_error,
                     invalid_products,
-                ) = await self._resolve_product_for_seller(seller, deal_params)
+                ) = await self._resolve_catalog_product(seller, deal_params)
+                resolved_id = resolved_product.id if resolved_product is not None else None
                 await self._emit(
                     EventType.PRODUCT_RESOLUTION,
                     payload={
@@ -1108,12 +1285,25 @@ class MultiSellerOrchestrator:
                     )
                 product_id = resolved_id
 
+            # The brief's deal-type preference, against what THIS seller's
+            # product is sold as: never quote a type the product isn't sold as.
+            deal_type, deal_type_error = _choose_deal_type(deal_params, resolved_product)
+            if deal_type is None:
+                logger.info("Skipping seller %s: %s", seller.agent_id, deal_type_error)
+                return SellerQuoteResult(
+                    seller_id=seller.agent_id,
+                    seller_url=seller_url,
+                    quote=None,
+                    deal_type=deal_params.deal_type,
+                    error=deal_type_error,
+                )
+
             try:
                 client = self._client_for_booking(seller_url)
 
                 quote_request = QuoteRequest(
                     product_id=product_id,
-                    deal_type=deal_params.deal_type,
+                    deal_type=deal_type,
                     impressions=deal_params.impressions,
                     flight_start=deal_params.flight_start,
                     flight_end=deal_params.flight_end,
@@ -1122,11 +1312,19 @@ class MultiSellerOrchestrator:
                     audience_plan=deal_params.audience_plan,
                 )
 
-                # Apply timeout
-                quote = await asyncio.wait_for(
-                    client.request_quote(quote_request),
-                    timeout=self._quote_timeout,
-                )
+                if quote_request.target_cpm is not None and (
+                    (quote_request.deal_type or "").upper() == "PG"
+                ):
+                    quote = await self._quote_pg_once(client, quote_request, resolved_product)
+                else:
+                    # Apply timeout
+                    quote = await asyncio.wait_for(
+                        client.request_quote(quote_request),
+                        timeout=self._quote_timeout,
+                    )
+                    quote = await self._guard_target_overpay(
+                        client, quote_request, quote, seller.agent_id
+                    )
 
                 cpm_display = (
                     f"{quote.pricing.final_cpm:.2f}"
@@ -1144,7 +1342,7 @@ class MultiSellerOrchestrator:
                     seller_id=seller.agent_id,
                     seller_url=seller_url,
                     quote=quote,
-                    deal_type=deal_params.deal_type,
+                    deal_type=deal_type,
                     error=None,
                 )
 
@@ -1155,7 +1353,7 @@ class MultiSellerOrchestrator:
                     seller_id=seller.agent_id,
                     seller_url=seller_url,
                     quote=None,
-                    deal_type=deal_params.deal_type,
+                    deal_type=deal_type,
                     error=msg,
                 )
             except Exception as exc:  # noqa: BLE001 - per-seller isolation; one failure must not block others
@@ -1169,7 +1367,7 @@ class MultiSellerOrchestrator:
                     seller_id=seller.agent_id,
                     seller_url=seller_url,
                     quote=None,
-                    deal_type=deal_params.deal_type,
+                    deal_type=deal_type,
                     error=msg,
                 )
 
@@ -1253,8 +1451,15 @@ class MultiSellerOrchestrator:
     # Stage 3.5: Negotiate above-ceiling quotes within the band
     # ------------------------------------------------------------------
 
-    def _get_negotiation_client(self) -> Any:
-        """Return the negotiation client, constructing the default lazily.
+    def _get_negotiation_client(self, seller_url: str | None = None) -> Any:
+        """Return the negotiation client for *seller_url*.
+
+        An injected ``negotiation_client`` is returned as-is. Otherwise a
+        client is built per seller with that seller's stored API key (the
+        same ``ApiKeyStore`` lookup ``_client_for_booking`` uses), so the
+        proposal open and every negotiation message carry the buyer's
+        credential: the seller prices the negotiation at the key's tier and
+        ties it to the buyer that owns the quote.
 
         The default client is bounded by the DEDICATED negotiation timeout
         (``NegotiationConfig.timeout_seconds``), NOT the quote timeout:
@@ -1262,13 +1467,23 @@ class MultiSellerOrchestrator:
         the proposal open with a synchronous LLM crew measured at ~646 s
         live.
         """
-        if self._negotiation_client is None:
-            from ..negotiation.client import NegotiationClient
+        if self._negotiation_client is not None:
+            return self._negotiation_client
 
-            self._negotiation_client = NegotiationClient(
-                timeout=self._negotiation_config.timeout_seconds
+        from ..negotiation.client import NegotiationClient
+
+        api_key = self._key_store.get_key(seller_url) if seller_url else None
+        if seller_url and api_key is None:
+            logger.info(
+                "No stored API key for seller %s; negotiating without a "
+                "credential. If the seller requires one, this will surface "
+                "as a 401 from the seller.",
+                seller_url,
             )
-        return self._negotiation_client
+        return NegotiationClient(
+            timeout=self._negotiation_config.timeout_seconds,
+            api_key=api_key,
+        )
 
     async def negotiate_above_ceiling(
         self,
@@ -1306,7 +1521,8 @@ class MultiSellerOrchestrator:
                 seller_id=result.seller_id,
                 quote=result.quote,
                 quote_cpm=cpm,
-                deal_params=deal_params,
+                # Negotiate (and re-quote) the deal type this seller was quoted.
+                deal_params=dataclasses.replace(deal_params, deal_type=result.deal_type),
                 max_cpm=max_cpm,
             )
             records.append(record)
@@ -1399,7 +1615,7 @@ class MultiSellerOrchestrator:
             },
         )
 
-        client = self._get_negotiation_client()
+        client = self._get_negotiation_client(seller_url)
 
         # ---- Round 1: proposal-led open at the buyer's target ----
         try:
@@ -1778,12 +1994,14 @@ class MultiSellerOrchestrator:
         incompatible_sellers: list[str] = []
         degradation_logs: dict[str, DegradationLog] = {}
         unconfirmed_bookings: list[dict[str, Any]] = []
+        pending_approvals: list[dict[str, Any]] = []
         remaining_budget = budget
         total_spend = 0.0
 
         for nq in ranked_quotes:
-            # An unconfirmed booking may be a deal already, so it takes a slot.
-            if len(booked_deals) + len(unconfirmed_bookings) >= count:
+            # A held or unconfirmed booking may still become (or already be)
+            # a deal, so each takes a slot.
+            if len(booked_deals) + len(pending_approvals) + len(unconfirmed_bookings) >= count:
                 break
 
             # Skip if minimum spend exceeds remaining budget
@@ -1885,6 +2103,40 @@ class MultiSellerOrchestrator:
                     unknown.error_code,
                 )
 
+            except DealBookingPendingApproval as pending:
+                # The seller holds the booking for its operator (HTTP 202).
+                # Not a failure and not a deal: keep it so the caller can
+                # re-submit once the seller decides, and reserve its spend.
+                reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                remaining_budget -= reserved
+                held_request = pending.booking_request or DealBookingRequest(
+                    quote_id=nq.quote_id, audience_plan=audience_plan
+                )
+                entry = {
+                    "quote_id": nq.quote_id,
+                    "approval_id": pending.approval_id,
+                    "seller_id": nq.seller_id,
+                    "seller_url": seller_url,
+                    "reserved_spend": reserved,
+                    "message": pending.message,
+                    # The seller's approval covers the terms it was asked
+                    # for, audience plan included (original or degraded):
+                    # a re-submission sends exactly this request.
+                    "booking_request": held_request.model_dump(mode="json", exclude_none=True),
+                }
+                if pending.degradation_log:
+                    entry["degradation_log"] = [
+                        e.model_dump(mode="json") if hasattr(e, "model_dump") else e
+                        for e in pending.degradation_log
+                    ]
+                pending_approvals.append(entry)
+                logger.info(
+                    "Booking of quote %s held by seller %s for approval %s",
+                    nq.quote_id,
+                    nq.seller_id,
+                    pending.approval_id or "(no id)",
+                )
+
             except _SellerIncompatibleForCampaign as exc:
                 # Audience-plan negotiation exhausted -- the seller stays in the
                 # ranked list for other campaigns but is marked incompatible
@@ -1927,6 +2179,7 @@ class MultiSellerOrchestrator:
             remaining_budget=remaining_budget,
             incompatible_sellers=incompatible_sellers,
             degradation_logs=degradation_logs,
+            pending_approvals=pending_approvals,
             unconfirmed_bookings=unconfirmed_bookings,
         )
 
@@ -1943,11 +2196,14 @@ class MultiSellerOrchestrator:
         - ``already_booked``: 409 ``quote_already_booked`` without a replay
           (the key's record expired): a deal exists that the buyer can't
           read. Never re-quote; reconcile with the seller.
-        - ``not_booked``: the seller answered that the quote can't be
-          booked (404 / 410 / 400), so no deal exists under this key and
-          the line can be re-quoted.
-        - ``error``: any other answer (auth, conflict, connection); keep it
-          unconfirmed and try again.
+        - ``held``: the seller is holding the booking for its operator
+          (HTTP 202); ``approval_id`` and ``booking_request`` say which. It
+          is re-submitted like any held booking, never re-quoted.
+        - ``not_booked``: the quote is gone (404 / 410), so no deal exists
+          under this key and the line can be re-quoted.
+        - ``error``: any other answer (a 400, auth, conflict, connection);
+          keep it unconfirmed and try again. A 400 doesn't prove nothing
+          was booked, so it is not ``not_booked``.
 
         Args:
             entry: An entry from ``DealSelection.unconfirmed_bookings``.
@@ -1960,10 +2216,18 @@ class MultiSellerOrchestrator:
         except DealBookingOutcomeUnknown as exc:
             outcome.update(status="unknown", error_code=exc.error_code, error=str(exc))
             return outcome
+        except DealBookingPendingApproval as held:
+            outcome.update(
+                status="held",
+                approval_id=held.approval_id,
+                message=held.message,
+                booking_request=request.model_dump(mode="json", exclude_none=True),
+            )
+            return outcome
         except DealsClientError as exc:
             if exc.status_code == 409 and exc.error_code == "quote_already_booked":
                 status = "already_booked"
-            elif exc.status_code in (400, 404, 410):
+            elif exc.status_code in (404, 410):
                 status = "not_booked"
             else:
                 status = "error"
@@ -1977,6 +2241,95 @@ class MultiSellerOrchestrator:
                 "deal_id": deal.deal_id,
                 "quote_id": entry["quote_id"],
                 "seller_id": entry.get("seller_id", ""),
+                "deal_type": deal.deal_type,
+                "final_cpm": deal.pricing.final_cpm,
+            },
+        )
+        return outcome
+
+    async def resubmit_pending_booking(self, pending: dict[str, Any]) -> dict[str, Any]:
+        """Re-submit a booking the seller held for approval.
+
+        Call this after the seller's operator has had time to decide (on a
+        schedule or a trigger; this method does not wait). It re-posts the
+        request the seller is holding (``booking_request``: the same
+        ``quote_id`` and the same audience plan, original or degraded),
+        because the seller's approval covers those terms.
+
+        Every re-submit of one held booking carries the same idempotency
+        key (``resubmit_idempotency_key``, set on the entry the first time).
+        The seller doesn't record a held (202) answer under the key, so an
+        undecided booking is re-evaluated each time; once one re-submit is
+        booked, a repeat (after a timeout, or a concurrent request) replays
+        that deal instead of booking again or failing with
+        ``quote_already_booked``. The seller's answer is classified:
+
+        - ``booked``: the deal was issued (``deal`` holds the DealResponse).
+        - ``pending``: still awaiting the operator; try again later.
+        - ``already_booked``: 409 ``quote_already_booked`` that a replay
+          under the key didn't resolve: the quote was booked, but this
+          buyer can't see the deal yet. Keep it held and reconcile; never
+          treat it as a rejection.
+        - ``rejected``: 409 ``booking_rejected`` or ``proposal_rejected``.
+          Stop retrying.
+        - ``expired``: 410 ``quote_expired``. Stop retrying; re-quote.
+        - ``error``: any other failure (``error`` holds the message).
+
+        Args:
+            pending: An entry from ``DealSelection.pending_approvals``.
+
+        Returns:
+            Dict with ``status``, ``quote_id``, ``approval_id`` and, by
+            outcome, ``deal``, ``error_code`` or ``error``.
+        """
+        quote_id = pending["quote_id"]
+        outcome: dict[str, Any] = {
+            "quote_id": quote_id,
+            "approval_id": pending.get("approval_id", ""),
+        }
+        client = self._client_for_booking(pending["seller_url"])
+        held_request = pending.get("booking_request")
+        request = (
+            DealBookingRequest.model_validate(held_request)
+            if held_request
+            else DealBookingRequest(quote_id=quote_id)
+        )
+        # One key for every re-submit of this held booking (stored on the
+        # entry, so it survives across calls).
+        key = pending.setdefault("resubmit_idempotency_key", uuid.uuid4().hex)
+        try:
+            try:
+                deal = await client.book_deal(request, idempotency_key=key)
+            except DealsClientError as exc:
+                if not (exc.status_code == 409 and exc.error_code == "quote_already_booked"):
+                    raise
+                # Booked by a concurrent re-submit that hadn't recorded its
+                # key yet: one replay under the same key returns that deal.
+                deal = await client.book_deal(request, idempotency_key=key)
+        except DealBookingPendingApproval as still_pending:
+            outcome["status"] = "pending"
+            outcome["approval_id"] = still_pending.approval_id or outcome["approval_id"]
+            return outcome
+        except DealsClientError as exc:
+            if exc.status_code == 409 and exc.error_code == "quote_already_booked":
+                outcome.update(status="already_booked", error_code=exc.error_code)
+            elif exc.status_code == 409 and exc.error_code in _TERMINAL_RESUBMIT_REJECTIONS:
+                outcome.update(status="rejected", error_code=exc.error_code)
+            elif exc.status_code == 410 and exc.error_code == "quote_expired":
+                outcome.update(status="expired", error_code=exc.error_code)
+            else:
+                outcome.update(status="error", error_code=exc.error_code, error=str(exc))
+            return outcome
+
+        outcome.update(status="booked", deal=deal)
+        if pending.get("degradation_log"):
+            outcome["degradation_log"] = pending["degradation_log"]
+        await self._emit(
+            EventType.DEAL_BOOKED,
+            payload={
+                "deal_id": deal.deal_id,
+                "quote_id": quote_id,
+                "seller_id": pending.get("seller_id", ""),
                 "deal_type": deal.deal_type,
                 "final_cpm": deal.pricing.final_cpm,
             },
@@ -2094,6 +2447,11 @@ class MultiSellerOrchestrator:
             deal = await client.book_deal(retry_request)
         except DealBookingOutcomeUnknown:
             # Not a rejection: the seller may have booked the degraded plan.
+            raise
+        except DealBookingPendingApproval as held:
+            # Held on the degraded plan: the hold carries that request, and
+            # the log of what was degraded to get there.
+            held.degradation_log = list(degradation_log)
             raise
         except DealsClientError as retry_exc:
             # The retry failed too. Per scope: mark seller incompatible for
@@ -2274,6 +2632,10 @@ class MultiSellerOrchestrator:
             # The retry path already decided incompatibility. Surface
             # unchanged so the caller marks the seller.
             raise
+        except DealBookingPendingApproval as held:
+            # Held: record the pre-flight drops ahead of any retry-time ones.
+            held.degradation_log = list(preflight_log) + list(held.degradation_log)
+            raise
 
         # The combined log: pre-flight drops first, then retry-time drops
         # (if any). This is what the caller surfaces as `degradation_logs`
@@ -2390,6 +2752,7 @@ class MultiSellerOrchestrator:
             payload={
                 "deals_booked": len(selection.booked_deals),
                 "deals_failed": len(selection.failed_bookings),
+                "deals_pending_approval": len(selection.pending_approvals),
                 "total_spend": selection.total_spend,
                 "remaining_budget": selection.remaining_budget,
             },

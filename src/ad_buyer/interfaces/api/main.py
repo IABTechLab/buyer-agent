@@ -8,12 +8,12 @@ import sqlite3
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from ... import __version__
@@ -205,6 +205,31 @@ class CampaignBrief(BaseModel):
     target_audience: dict[str, Any]
     kpis: dict[str, Any] = Field(default_factory=dict)
     channels: list[str] | None = None
+    deal_types: list[Literal["PG", "PD", "PA"]] | None = Field(
+        default=None,
+        description=(
+            'Preferred deal types, most preferred first (e.g. ["PG"] to buy display '
+            "as programmatic guaranteed). Each seller is quoted the first of these "
+            "its product is sold as. Case-insensitive; a single string is accepted. "
+            "Omit to use the per-channel defaults."
+        ),
+    )
+
+    @field_validator("deal_types", mode="before")
+    @classmethod
+    def _normalize_deal_types(cls, value: Any) -> Any:
+        """Accept what the flow accepts: a single string, any case; de-duplicate."""
+        if value is None:
+            return None
+        values = [value] if isinstance(value, str) else value
+        if not isinstance(values, list):
+            return value
+        normalized: list[Any] = []
+        for item in values:
+            item = item.strip().upper() if isinstance(item, str) else item
+            if item not in normalized:
+                normalized.append(item)
+        return normalized
 
 
 class BookingRequest(BaseModel):
@@ -234,6 +259,7 @@ class BookingStatus(BaseModel):
     budget_allocations: dict[str, Any] | None = None
     recommendations: list[dict[str, Any]] | None = None
     booked_lines: list[dict[str, Any]] | None = None
+    seller_pending_approvals: list[dict[str, Any]] | None = None
     errors: list[str] | None = None
     created_at: str
     updated_at: str
@@ -329,6 +355,7 @@ async def get_booking_status(
         budget_allocations=job.get("budget_allocations"),
         recommendations=job.get("recommendations"),
         booked_lines=job.get("booked_lines"),
+        seller_pending_approvals=job.get("seller_pending_approvals"),
         errors=job.get("errors"),
         created_at=job["created_at"],
         updated_at=job["updated_at"],
@@ -394,6 +421,34 @@ async def approve_all_recommendations(
         store=_get_store(),
         persist=_persist_job,
     )
+
+
+@app.post("/bookings/{job_id}/resubmit", tags=["Bookings"])
+async def resubmit_held_bookings(
+    job_id: str,
+    _operator=Depends(require_operator_key),
+) -> dict[str, Any]:
+    """Re-submit the bookings a seller is holding for its operator's approval.
+
+    Call this after the seller has decided (the job lists the held bookings
+    in ``seller_pending_approvals``). Each one is re-posted exactly as it
+    was held, audience plan included. Approved bookings become booked lines;
+    rejected or expired ones are dropped and reported; undecided ones stay
+    held. The job status is updated as for ``approve``. While a re-submit
+    runs the job is ``resubmitting``, and another re-submit gets 409.
+    """
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = jobs[job_id]
+    # Claim before any await, so a double click or a client retry can't
+    # re-submit the same held bookings twice at once. The flow must still
+    # be resident: it holds the recommendations and the orchestrator.
+    refused = booking_service.begin_resubmit(job)
+    if refused:
+        raise HTTPException(status_code=refused[0], detail=refused[1])
+
+    return await booking_service.resubmit(job_id, job, persist=_persist_job)
 
 
 @app.get("/bookings", tags=["Bookings"])

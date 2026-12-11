@@ -155,6 +155,11 @@ class BookingState(BaseModel):
     unconfirmed_bookings: dict[str, dict[str, Any]] = Field(
         default_factory=dict, alias="unconfirmedBookings"
     )
+    # Bookings a seller is holding for its operator's approval (HTTP 202).
+    # Not deals yet; see MultiSellerOrchestrator.resubmit_pending_booking.
+    seller_pending_approvals: list[dict[str, Any]] = Field(
+        default_factory=list, alias="sellerPendingApprovals"
+    )
 
     # Execution tracking
     execution_status: ExecutionStatus = Field(

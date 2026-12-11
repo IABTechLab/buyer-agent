@@ -1177,6 +1177,196 @@ class TestApprovalAndBooking:
         assert result["booked"] == 0
         assert flow.state.execution_status == ExecutionStatus.FAILED
 
+    def test_seller_approval_hold_is_pending_not_failed(self, flow, mock_orchestrator):
+        """A seller holding every booking (HTTP 202) is pending, not FAILED (buyer#155)."""
+        self._setup_pending_approvals(flow)
+
+        async def _held(inventory_requirements, deal_params, budget, max_deals=3):
+            return OrchestrationResult(
+                discovered_sellers=[MagicMock(agent_id="seller-1")],
+                quote_results=[],
+                ranked_quotes=[],
+                selection=DealSelection(
+                    booked_deals=[],
+                    failed_bookings=[],
+                    total_spend=0.0,
+                    remaining_budget=budget,
+                    pending_approvals=[
+                        {
+                            "quote_id": f"quote-{deal_params.product_id}",
+                            "approval_id": f"apr-{deal_params.product_id}",
+                            "seller_id": "seller-1",
+                            "seller_url": "http://seller-1",
+                            "reserved_spend": 0.0,
+                            "message": "held",
+                        }
+                    ],
+                ),
+            )
+
+        mock_orchestrator.orchestrate.side_effect = _held
+
+        result = flow.approve_all()
+
+        assert result["status"] == "pending_seller_approval"
+        assert result["booked"] == 0
+        assert result["failed"] == []
+        assert len(result["pending_seller_approval"]) == 3
+        assert {e["approval_id"] for e in flow.state.seller_pending_approvals} == {
+            "apr-prod_a",
+            "apr-prod_b",
+            "apr-prod_c",
+        }
+        assert flow.state.execution_status == ExecutionStatus.COMPLETED
+        assert flow.state.errors == []
+
+    def _hold_everything(self, flow, mock_orchestrator):
+        """Approve all three recommendations with every booking held (HTTP 202)."""
+        self._setup_pending_approvals(flow)
+
+        async def _held(inventory_requirements, deal_params, budget, max_deals=3):
+            pid = deal_params.product_id
+            return OrchestrationResult(
+                discovered_sellers=[MagicMock(agent_id="seller-1")],
+                quote_results=[],
+                ranked_quotes=[],
+                selection=DealSelection(
+                    booked_deals=[],
+                    failed_bookings=[],
+                    total_spend=0.0,
+                    remaining_budget=budget,
+                    pending_approvals=[
+                        {
+                            "quote_id": f"quote-{pid}",
+                            "approval_id": f"apr-{pid}",
+                            "seller_id": "seller-1",
+                            "seller_url": "http://seller-1",
+                            "reserved_spend": 0.0,
+                            "message": "held",
+                            "booking_request": {"quote_id": f"quote-{pid}"},
+                        }
+                    ],
+                ),
+            )
+
+        mock_orchestrator.orchestrate.side_effect = _held
+        assert flow.approve_all()["status"] == "pending_seller_approval"
+
+    def test_resubmit_books_approved_drops_rejected_keeps_undecided(self, flow, mock_orchestrator):
+        """Resubmitting held bookings: approved -> booked line, rejected -> failed, else held."""
+        self._hold_everything(flow, mock_orchestrator)
+
+        async def _resubmit(entry):
+            quote_id = entry["quote_id"]
+            out = {"quote_id": quote_id, "approval_id": entry["approval_id"]}
+            if quote_id == "quote-prod_a":
+                params = MagicMock(
+                    product_id="prod_a",
+                    deal_type="PD",
+                    target_cpm=12.0,
+                    impressions=500000,
+                    flight_start="2026-04-01",
+                    flight_end="2026-04-30",
+                )
+                return {**out, "status": "booked", "deal": _make_seller_deal_response(params)}
+            if quote_id == "quote-prod_b":
+                return {**out, "status": "rejected", "error_code": "booking_rejected"}
+            return {**out, "status": "pending", "approval_id": "apr-new"}
+
+        mock_orchestrator.resubmit_pending_booking.side_effect = _resubmit
+
+        result = flow.resubmit_seller_approvals()
+
+        # Each held entry is passed back as held (same request).
+        sent = [c.args[0] for c in mock_orchestrator.resubmit_pending_booking.call_args_list]
+        assert [e["booking_request"]["quote_id"] for e in sent] == [
+            "quote-prod_a",
+            "quote-prod_b",
+            "quote-prod_c",
+        ]
+        assert result["status"] == "success"
+        assert result["booked"] == 1
+        assert [b.deal_id for b in flow.state.booked_lines] == ["SELLER-DEAL-prod_a"]
+        assert flow.state.booked_lines[0].seller_id == "seller-1"
+        assert [f["product_id"] for f in result["failed"]] == ["prod_b"]
+        # The undecided one stays held, with the seller's latest approval id.
+        assert [
+            (e["product_id"], e["approval_id"]) for e in flow.state.seller_pending_approvals
+        ] == [("prod_c", "apr-new")]
+        assert result["pending_seller_approval"] == flow.state.seller_pending_approvals
+        assert {r["status"] for r in result["resubmitted"]} == {"booked", "rejected", "pending"}
+        assert all("deal" not in r for r in result["resubmitted"])
+
+    @pytest.mark.parametrize(
+        ("outcome", "error_code"),
+        [("error", "timeout"), ("already_booked", "quote_already_booked")],
+    )
+    def test_resubmit_unknown_or_already_booked_stays_held_never_failed(
+        self, flow, mock_orchestrator, outcome, error_code
+    ):
+        """A transport error or ``quote_already_booked`` may mean the seller booked it."""
+        self._hold_everything(flow, mock_orchestrator)
+        for i, rec in enumerate(flow.state.pending_approvals):
+            rec._store_deal_id = i + 1
+        flow._persist_deal_status = MagicMock()
+
+        async def _resubmit(entry):
+            return {
+                "quote_id": entry["quote_id"],
+                "approval_id": entry["approval_id"],
+                "status": outcome,
+                "error_code": error_code,
+            }
+
+        mock_orchestrator.resubmit_pending_booking.side_effect = _resubmit
+        result = flow.resubmit_seller_approvals()
+
+        assert result["status"] == "pending_seller_approval"
+        assert result["failed"] == []
+        assert len(flow.state.seller_pending_approvals) == 3
+        assert all(c.args[1] != "failed" for c in flow._persist_deal_status.call_args_list)
+        assert not any("rejected" in e for e in flow.state.errors)
+        if outcome == "already_booked":
+            assert any("already booked" in e for e in flow.state.errors)
+
+    def test_resubmit_all_undecided_stays_pending(self, flow, mock_orchestrator):
+        self._hold_everything(flow, mock_orchestrator)
+
+        async def _pending(entry):
+            return {
+                "quote_id": entry["quote_id"],
+                "approval_id": entry["approval_id"],
+                "status": "pending",
+            }
+
+        mock_orchestrator.resubmit_pending_booking.side_effect = _pending
+        result = flow.resubmit_seller_approvals()
+        assert result["status"] == "pending_seller_approval"
+        assert len(flow.state.seller_pending_approvals) == 3
+        assert flow.state.booked_lines == []
+
+    def test_resubmit_all_rejected_is_failed(self, flow, mock_orchestrator):
+        self._hold_everything(flow, mock_orchestrator)
+
+        async def _rejected(entry):
+            return {
+                "quote_id": entry["quote_id"],
+                "approval_id": entry["approval_id"],
+                "status": "expired",
+                "error_code": "quote_expired",
+            }
+
+        mock_orchestrator.resubmit_pending_booking.side_effect = _rejected
+        result = flow.resubmit_seller_approvals()
+        assert result["status"] == "failed"
+        assert flow.state.seller_pending_approvals == []
+        assert len(result["failed"]) == 3
+
+    def test_resubmit_with_nothing_held_calls_no_seller(self, flow, mock_orchestrator):
+        result = flow.resubmit_seller_approvals()
+        assert result["resubmitted"] == []
+        mock_orchestrator.resubmit_pending_booking.assert_not_called()
+
     def test_orchestrate_called_once_per_approved_recommendation(self, flow, mock_orchestrator):
         """Composition: one orchestrate call per approved recommendation.
 
@@ -1418,3 +1608,140 @@ class TestCrewAI110FlowStateRegression:
             from ad_buyer.models.flow_state import BookingState
 
             flow.state = BookingState(campaign_brief={"name": "should_fail"})
+
+
+class TestBriefDealTypePreference:
+    """A brief can ask for a deal type (e.g. PG for display).
+
+    Without one, branding/performance lines were always quoted as PD: a buyer
+    had no way to buy display as programmatic guaranteed.
+    """
+
+    def _approve(self, flow, channel="branding"):
+        rec = _make_recommendation("prod_a", channel, 500000, 15.0)
+        rec.status = "pending_approval"
+        flow.state.pending_approvals = [rec]
+        flow.state.execution_status = ExecutionStatus.AWAITING_APPROVAL
+        return flow.approve_recommendations(["prod_a"])
+
+    def _deal_type(self, mock_orchestrator):
+        kwargs = mock_orchestrator.orchestrate.call_args.kwargs
+        return kwargs["deal_params"].deal_type, kwargs["inventory_requirements"].deal_types
+
+    @pytest.mark.parametrize("channel", ["branding", "performance", "mobile_app", "ctv"])
+    def test_no_preference_keeps_channel_defaults(self, flow, mock_orchestrator, channel):
+        self._approve(flow, channel)
+        expected = "PG" if channel == "ctv" else "PD"
+        assert self._deal_type(mock_orchestrator)[0] == expected
+
+    @pytest.mark.parametrize(
+        "brief_update",
+        [
+            {"deal_types": ["PG"]},
+            {"deal_types": ["pg", "PD"]},
+            {"deal_types": "PG"},
+            {"kpis": {"deal_types": ["PG"]}},
+            {"kpis": {"deal_type": "PG"}},
+        ],
+    )
+    def test_pg_preference_books_display_as_pg(self, flow, mock_orchestrator, brief_update):
+        flow.state.campaign_brief = {**flow.state.campaign_brief, **brief_update}
+
+        self._approve(flow, "branding")
+
+        deal_type, deal_types = self._deal_type(mock_orchestrator)
+        assert deal_type == "PG"
+        assert deal_types[0] == "PG"
+
+    def test_explicit_none_keeps_defaults(self, flow, mock_orchestrator):
+        # REST model_dump() sends deal_types=None when the field is omitted.
+        flow.state.campaign_brief = {**flow.state.campaign_brief, "deal_types": None}
+        self._approve(flow, "branding")
+        assert self._deal_type(mock_orchestrator)[0] == "PD"
+
+    def test_preference_reaches_the_orchestrator_in_order(self, flow, mock_orchestrator):
+        # The orchestrator picks per seller from this list (most preferred
+        # first), against what each seller's product is sold as.
+        flow.state.campaign_brief = {**flow.state.campaign_brief, "deal_types": ["pg", "PD"]}
+        self._approve(flow, "branding")
+        params = mock_orchestrator.orchestrate.call_args.kwargs["deal_params"]
+        assert params.preferred_deal_types == ["PG", "PD"]
+
+    def test_no_preference_sends_none(self, flow, mock_orchestrator):
+        self._approve(flow, "branding")
+        params = mock_orchestrator.orchestrate.call_args.kwargs["deal_params"]
+        assert params.preferred_deal_types is None
+
+    def test_null_kpis_deal_types_does_not_hide_deal_type(self, flow, mock_orchestrator):
+        flow.state.campaign_brief = {
+            **flow.state.campaign_brief,
+            "kpis": {"deal_types": None, "deal_type": "PG"},
+        }
+        self._approve(flow, "branding")
+        assert self._deal_type(mock_orchestrator)[0] == "PG"
+
+    def test_unsupported_deal_type_fails_the_line_with_the_reason(self, flow, mock_orchestrator):
+        from ad_buyer.orchestration.multi_seller import SellerQuoteResult
+
+        async def _skipped(inventory_requirements, deal_params, budget, max_deals=3):
+            return OrchestrationResult(
+                discovered_sellers=[MagicMock(agent_id="seller-1")],
+                quote_results=[
+                    SellerQuoteResult(
+                        seller_id="seller-1",
+                        seller_url="http://seller-1",
+                        quote=None,
+                        deal_type="PG",
+                        error="deal_type_not_supported: product 'p' is sold as PD, PA; "
+                        "the brief asks for PG",
+                    )
+                ],
+                ranked_quotes=[],
+                selection=DealSelection(
+                    booked_deals=[], failed_bookings=[], total_spend=0.0, remaining_budget=budget
+                ),
+            )
+
+        mock_orchestrator.orchestrate.side_effect = _skipped
+        flow.state.campaign_brief = {**flow.state.campaign_brief, "deal_types": ["PG"]}
+
+        result = self._approve(flow, "branding")
+
+        assert result["booked"] == 0
+        assert "deal_type_not_supported" in str(result["failed"])
+        assert "deal_type_not_supported" in flow.state.errors[-1]
+
+    @pytest.mark.parametrize("bad", [["XX"], ["PG", "guaranteed"], [3]])
+    def test_invalid_preference_fails_validation(self, flow, valid_campaign_brief, bad):
+        flow.state.campaign_brief = {**valid_campaign_brief, "deal_types": bad}
+
+        result = flow.receive_campaign_brief()
+
+        assert result["status"] == "failed"
+        assert flow.state.execution_status == ExecutionStatus.VALIDATION_FAILED
+        assert "Invalid deal_types" in flow.state.errors[0]
+
+
+class TestRestBriefDealTypes:
+    def test_field_is_optional_and_validated(self):
+        from pydantic import ValidationError
+
+        from ad_buyer.interfaces.api.main import CampaignBrief
+
+        base = {
+            "name": "c",
+            "objectives": ["awareness"],
+            "budget": 1000,
+            "start_date": "2027-01-10",
+            "end_date": "2027-01-31",
+            "target_audience": {},
+        }
+        assert CampaignBrief(**base).deal_types is None
+        assert CampaignBrief(**base, deal_types=["PG"]).model_dump()["deal_types"] == ["PG"]
+        with pytest.raises(ValidationError):
+            CampaignBrief(**base, deal_types=["guaranteed"])
+        # Same input the flow accepts: any case, a single string, duplicates.
+        assert CampaignBrief(**base, deal_types=["pg", " pd "]).deal_types == ["PG", "PD"]
+        assert CampaignBrief(**base, deal_types="pg").deal_types == ["PG"]
+        assert CampaignBrief(**base, deal_types=["PG", "pg"]).deal_types == ["PG"]
+        assert CampaignBrief(**base, deal_types=[]).deal_types == []

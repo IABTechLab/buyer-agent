@@ -152,6 +152,59 @@ def _outcome_unknown(exc: DealsClientError) -> bool:
     )
 
 
+def _is_pending_approval(payload: Any) -> bool:
+    """True when a booking response is a seller approval hold, not a deal.
+
+    Keyed on the body's ``status`` (a deal is never ``pending_approval``);
+    seller-agent sends it with HTTP 202.
+    """
+    return isinstance(payload, dict) and payload.get("status") == "pending_approval"
+
+
+class DealBookingPendingApproval(Exception):  # noqa: N818 - an outcome, not an error
+    """The seller is holding a booking for operator approval (HTTP 202).
+
+    An approval-gated seller answers ``POST /api/v1/deals`` with HTTP 202
+    and ``{"status": "pending_approval", "approval_id": ..., ...}`` instead
+    of a deal. No deal exists yet: once the seller's operator decides,
+    re-submitting the same ``quote_id`` returns the deal (200/201) or a
+    409 rejection.
+
+    This is deliberately NOT a ``DealsClientError`` subclass, so the
+    booking wrappers' ``except DealsClientError`` retry paths let it pass
+    through untouched.
+
+    Attributes:
+        quote_id: The quote whose booking is held.
+        approval_id: The seller's approval request id.
+        message: The seller's human-readable message.
+        body: The full 202 response body.
+        booking_request: The booking request the seller is holding. The
+            seller's approval covers its terms (audience plan included), so
+            a re-submission must send exactly this request.
+        degradation_log: Audience-plan degradation that produced
+            ``booking_request``'s plan, filled in by the orchestrator's
+            booking wrappers (empty when the plan went out as briefed).
+    """
+
+    def __init__(
+        self,
+        *,
+        quote_id: str,
+        approval_id: str,
+        message: str,
+        body: dict[str, Any],
+        booking_request: Any = None,
+    ):
+        super().__init__(message or f"Booking of quote {quote_id} is pending seller approval")
+        self.quote_id = quote_id
+        self.approval_id = approval_id
+        self.message = message
+        self.body = body
+        self.booking_request = booking_request
+        self.degradation_log: list[Any] = []
+
+
 class DealsClient:
     """Async client for the IAB Deals API v1.0 (quote-then-book flow).
 
@@ -276,15 +329,18 @@ class DealsClient:
 
         Args:
             booking_request: Deal booking parameters including the quote_id.
-            idempotency_key: Key to send. Pass the key from a
-                ``DealBookingOutcomeUnknown`` to confirm that booking: the
-                seller returns the deal it booked under that key, if any.
+            idempotency_key: Key to send with the booking. Reusing a key
+                with the same body makes the seller replay the deal it
+                booked under that key instead of booking again. Pass the key
+                from a ``DealBookingOutcomeUnknown`` to confirm that booking.
                 A fresh key is minted when omitted.
 
         Returns:
             DealResponse with the seller-issued Deal ID.
 
         Raises:
+            DealBookingPendingApproval: The seller is holding the booking
+                for operator approval (HTTP 202, ``pending_approval``).
             DealBookingOutcomeUnknown: No answer came back (timeouts,
                 broken connection, 502/503/504); the seller may have booked.
             DealsClientError: On other HTTP or transport errors.
@@ -332,7 +388,16 @@ class DealsClient:
                 idempotency_key=key,
                 booking_request=booking_request,
             ) from exc
-        wire_response = WireDealBookingResponse.model_validate(response.json())
+        payload = response.json()
+        if _is_pending_approval(payload):
+            raise DealBookingPendingApproval(
+                quote_id=str(payload.get("quote_id") or booking_request.quote_id),
+                approval_id=str(payload.get("approval_id") or ""),
+                message=str(payload.get("message") or ""),
+                body=payload,
+                booking_request=booking_request,
+            )
+        wire_response = WireDealBookingResponse.model_validate(payload)
         result = from_wire_deal_booking_response(wire_response)
 
         # Persist to DealStore if available

@@ -201,7 +201,7 @@ class TestJobStatusFromApproval:
         ],
     )
     def test_mapping(self, result, status):
-        assert booking_service._job_status_from_approval(result) == status
+        assert booking_service._job_status_from_result(result) == status
 
 
 class TestAutoApproveReportsWhatBooked:

@@ -20,6 +20,7 @@ only the thin in-memory registry + HTTP wiring.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import sqlite3
@@ -60,31 +61,51 @@ def _merge_flow_errors(job: dict[str, Any], flow: Any) -> None:
     must reach the job record pollers see. Errors already copied at
     kickoff time are not appended twice.
     """
-    if flow is None:
+    state = getattr(flow, "state", None)
+    if state is None:
         return
     existing = set(job["errors"])
-    for error in flow.state.errors:
+    for error in getattr(state, "errors", None) or []:
         if error not in existing:
             job["errors"].append(error)
             existing.add(error)
 
 
-# Job status while an approval is booking. A second approve/approve-all on
-# the same job is refused (409) until it finishes, so a client retry can't
-# book the same lines twice.
+# Job statuses while booking work runs on a job. Approvals and re-submits
+# share one busy check: while either runs, both are refused (409), so two
+# threads never drive one flow and a client retry can't book twice.
 APPROVING = "approving"
+RESUBMITTING = "resubmitting"
+_BUSY = {
+    APPROVING: "An approval for this job is already in progress",
+    RESUBMITTING: "A re-submit of this job's held bookings is already in progress",
+}
+# Approval outcomes that can be approved again: a retry books only lines
+# that are neither booked nor held by a seller.
+_RETRYABLE = ("failed", "partially_booked", "pending_seller_approval")
+
+# Approval runs still in progress, kept referenced until they finish (see
+# _run_claimed).
+_RUNNING: set[asyncio.Task[Any]] = set()
 
 
-def _job_status_from_approval(result: dict[str, Any]) -> str:
-    """Job status after an approval run.
+def _job_status_from_result(result: dict[str, Any]) -> str:
+    """Job status after an approval or re-submit run.
 
-    ``completed`` only when the run booked what was approved with no
-    failures; ``partially_booked`` when some lines booked and some failed;
-    ``failed`` when nothing booked. The last two can be retried.
+    - ``completed``: the run booked what it set out to, with no failures.
+    - ``partially_booked``: some lines booked, some failed.
+    - ``pending_seller_approval``: nothing booked yet, a seller is holding
+      at least one booking for its operator.
+    - ``failed``: nothing booked and nothing held.
+
+    The last three can be approved again (when a line failed).
     """
-    if result.get("status") != "success":
-        return "failed"
-    return "partially_booked" if result.get("failed") else "completed"
+    status = result.get("status")
+    if status == "success":
+        return "partially_booked" if result.get("failed") else "completed"
+    if status == "pending_seller_approval":
+        return "pending_seller_approval"
+    return "failed"
 
 
 def begin_approval(job: dict[str, Any]) -> tuple[int, str] | None:
@@ -95,47 +116,125 @@ def begin_approval(job: dict[str, Any]) -> tuple[int, str] | None:
     reading the job and calling this, so the check-and-claim is atomic on
     the event loop.
 
-    Approvable: ``awaiting_approval``, or an earlier approval that ended
-    ``failed`` / ``partially_booked`` (a retry books only what isn't booked).
+    Approvable: ``awaiting_approval``, or an earlier approval that left a
+    line failed (``failed`` / ``partially_booked`` /
+    ``pending_seller_approval``): a retry books only what isn't booked or
+    held by a seller.
     """
     status = job.get("status")
-    if status == APPROVING:
-        return 409, "An approval for this job is already in progress"
-    retryable = job.get("_approval_retryable", False) and status in ("failed", "partially_booked")
+    if status in _BUSY:
+        return 409, _BUSY[status]
+    retryable = job.get("_approval_retryable", False) and status in _RETRYABLE
     if status != "awaiting_approval" and not retryable:
         return 400, f"Job is not awaiting approval. Current status: {status}"
     if not job.get("_flow"):
         return 500, "Flow state not available. Job may have expired."
-    job["_status_before_approval"] = status
     job["status"] = APPROVING
     job["updated_at"] = utc_now().isoformat()
     return None
 
 
-def _finish_approval(job: dict[str, Any], flow: Any, result: dict[str, Any]) -> None:
-    """Record an approval run's outcome on the job."""
+def begin_resubmit(job: dict[str, Any]) -> tuple[int, str] | None:
+    """Claim ``job`` for a re-submit, or say why it can't be: ``(http_status, detail)``.
+
+    Same contract as :func:`begin_approval`: call it and set the status
+    without awaiting in between. Refused while an approval or another
+    re-submit runs.
+    """
+    status = job.get("status")
+    if status in _BUSY:
+        return 409, _BUSY[status]
+    if not job.get("seller_pending_approvals"):
+        return 400, f"Job has no bookings held for seller approval. Current status: {status}"
+    if not job.get("_flow"):
+        return 500, "Flow state not available. Job may have expired."
+    job["status"] = RESUBMITTING
+    job["updated_at"] = utc_now().isoformat()
+    return None
+
+
+def _refresh_from_flow(job: dict[str, Any], flow: Any) -> None:
+    """Copy the flow's booked, held and recommended lines onto the job."""
+    state = getattr(flow, "state", None)
+    if state is None:
+        return
+    job["booked_lines"] = [b.model_dump(mode="json") for b in state.booked_lines]
+    job["seller_pending_approvals"] = list(getattr(state, "seller_pending_approvals", None) or [])
+    recommendations = getattr(state, "pending_approvals", None)
+    if recommendations is not None:
+        # Refresh so pollers see live approved/rejected statuses instead of
+        # the stale pending snapshot (main PR #87).
+        job["recommendations"] = [r.model_dump(mode="json") for r in recommendations]
+
+
+def _finish_run(job: dict[str, Any], flow: Any, result: dict[str, Any]) -> None:
+    """Record an approval or re-submit run's outcome on the job."""
     _merge_flow_errors(job, flow)
-    job["status"] = _job_status_from_approval(result)
-    job["_approval_retryable"] = job["status"] in ("failed", "partially_booked")
-    job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
-    # Refresh recommendations so pollers see live approved/rejected
-    # statuses instead of the stale pending snapshot (main PR #87).
-    job["recommendations"] = [r.model_dump(mode="json") for r in flow.state.pending_approvals]
+    job["status"] = _job_status_from_result(result)
+    job["_approval_retryable"] = job["status"] in ("failed", "partially_booked") or bool(
+        result.get("failed")
+    )
+    _refresh_from_flow(job, flow)
     job["updated_at"] = utc_now().isoformat()
     job["progress"] = 1.0
 
 
-def _fail_approval(job: dict[str, Any], flow: Any, exc: Exception) -> dict[str, Any]:
-    """Record an approval that raised; the job stays retryable."""
-    logger.exception("Approval failed")
+def _fail_run(job: dict[str, Any], flow: Any, exc: Exception, what: str) -> dict[str, Any]:
+    """Record a run that raised. The job is ``failed`` and can be approved
+    again (and re-submitted, while it has held bookings)."""
+    logger.exception("%s failed", what)
+    job.setdefault("errors", [])
     _merge_flow_errors(job, flow)
-    job["errors"].append(f"Approval failed: {exc}")
+    job["errors"].append(f"{what} failed: {exc}")
     job["status"] = "failed"
     job["_approval_retryable"] = True
-    if flow is not None:
-        job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
+    _refresh_from_flow(job, flow)
     job["updated_at"] = utc_now().isoformat()
-    return {"status": "failed", "error": str(exc)}
+    return {"status": "failed", "job_status": "failed", "error": str(exc)}
+
+
+async def _run_claimed(
+    job_id: str,
+    job: dict[str, Any],
+    persist: PersistCallback,
+    work: Callable[[], dict[str, Any]],
+    what: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Run a claimed job's sync booking ``work`` off the event loop.
+
+    Returns ``(result, None)`` on success, or ``(None, failure_response)``
+    when ``work`` raised. Either way the job's outcome is recorded and
+    persisted, and the job leaves ``approving`` / ``resubmitting``.
+
+    The run is shielded: if the request is cancelled (client gone, server
+    shutting down), the worker thread keeps booking anyway, so the run
+    still finishes and records what it booked, instead of leaving the job
+    claimed for good (every later request would get 409).
+    """
+    flow = job["_flow"]
+    # A re-submit only touches held bookings: lines an earlier approval
+    # failed to book are still unbooked after it, so they stay retryable.
+    unbooked_lines_left = what == "Re-submit" and job.get("_approval_retryable", False)
+
+    async def _run() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        try:
+            result = await asyncio.to_thread(work)
+        except Exception as exc:  # noqa: BLE001 - record and keep the job retryable
+            failure = _fail_run(job, flow, exc, what)
+            persist(job_id, job)
+            return None, failure
+        _finish_run(job, flow, result)
+        if unbooked_lines_left:
+            job["_approval_retryable"] = True
+            if job["status"] == "completed":
+                job["status"] = "partially_booked"
+        persist(job_id, job)
+        return result, None
+
+    task = asyncio.ensure_future(_run())
+    _RUNNING.add(task)
+    task.add_done_callback(_RUNNING.discard)
+    return await asyncio.shield(task)
 
 
 def persist_job(store: Any, job_id: str, job: dict[str, Any]) -> None:
@@ -215,11 +314,10 @@ async def execute_booking(
         if auto_approve:
             # same reason as kickoff -- offload sync work.
             approval = await asyncio.to_thread(flow.approve_all)
-            _merge_flow_errors(job, flow)
-            job["booked_lines"] = [b.model_dump(mode="json") for b in flow.state.booked_lines]
-            # Report what actually booked: never "completed" with nothing booked.
-            job["status"] = _job_status_from_approval(approval or {})
-            job["_approval_retryable"] = job["status"] in ("failed", "partially_booked")
+            # Same mapping as the approve endpoints: never "completed" with
+            # nothing booked, and pending_seller_approval when every
+            # booking is held.
+            _finish_run(job, flow, approval if isinstance(approval, dict) else {})
         else:
             job["status"] = "awaiting_approval"
             if not job["recommendations"]:
@@ -254,20 +352,19 @@ async def approve(
 
     The caller must have claimed the job with :func:`begin_approval`.
     """
-    flow = job.get("_flow")
+    flow = job["_flow"]
     persist(job_id, job)
-    try:
-        # approve_recommendations() runs sync booking work (quotes, deals,
-        # negotiation); offload it so the event loop stays responsive.
-        result = await asyncio.to_thread(flow.approve_recommendations, approved_product_ids)
-    except Exception as exc:  # noqa: BLE001 - record and keep the job retryable
-        response = _fail_approval(job, flow, exc)
-        persist(job_id, job)
-        return response
-
-    _finish_approval(job, flow, result)
-    persist(job_id, job)
-
+    # approve_recommendations() runs sync booking work (quotes, deals,
+    # negotiation); offload it so the event loop stays responsive.
+    result, failure = await _run_claimed(
+        job_id,
+        job,
+        persist,
+        functools.partial(flow.approve_recommendations, approved_product_ids),
+        "Approval",
+    )
+    if failure is not None:
+        return failure
     return {
         "status": result.get("status"),
         "job_status": job["status"],
@@ -275,6 +372,7 @@ async def approve(
         "booked": result.get("booked", 0),
         "booked_now": result.get("booked_now", result.get("booked", 0)),
         "failed": result.get("failed", []),
+        "pending_seller_approval": result.get("pending_seller_approval", []),
         "total_cost": result.get("total_cost", 0),
     }
 
@@ -290,17 +388,32 @@ async def approve_all(
 
     The caller must have claimed the job with :func:`begin_approval`.
     """
-    flow = job.get("_flow")
+    flow = job["_flow"]
     persist(job_id, job)
-    try:
-        # approve_all() runs sync CrewAI work; offload it.
-        result = await asyncio.to_thread(flow.approve_all)
-    except Exception as exc:  # noqa: BLE001 - record and keep the job retryable
-        response = _fail_approval(job, flow, exc)
-        persist(job_id, job)
-        return response
+    # approve_all() runs sync CrewAI work; offload it.
+    result, failure = await _run_claimed(job_id, job, persist, flow.approve_all, "Approval")
+    if failure is not None:
+        return failure
+    return {**result, "job_status": job["status"]}
 
-    _finish_approval(job, flow, result)
+
+async def resubmit(
+    job_id: str,
+    job: dict[str, Any],
+    persist: Callable[[str, dict[str, Any]], None],
+) -> dict[str, Any]:
+    """Re-submit the bookings a seller is holding for approval.
+
+    The job must have been claimed with ``begin_resubmit``. Runs
+    ``DealBookingFlow.resubmit_seller_approvals`` (sync, it books through
+    the orchestrator) off the event loop, then updates the job the same
+    way the approve endpoints do, failure included.
+    """
+    flow = job["_flow"]
     persist(job_id, job)
-
+    result, failure = await _run_claimed(
+        job_id, job, persist, flow.resubmit_seller_approvals, "Re-submit"
+    )
+    if failure is not None:
+        return failure
     return {**result, "job_status": job["status"]}
