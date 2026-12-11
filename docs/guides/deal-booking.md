@@ -413,6 +413,37 @@ except DealsClientError as e:
         deal = await client.book_deal(DealBookingRequest(quote_id=new_quote.quote_id))
 ```
 
+### Bookings Held for Seller Approval (HTTP 202)
+
+A seller with an approval gate on bookings answers `POST /api/v1/deals` with HTTP 202 and `{"status": "pending_approval", "approval_id": ...}` instead of a deal. No deal exists yet. `book_deal` raises `DealBookingPendingApproval` (not a `DealsClientError`), carrying `quote_id`, `approval_id` and the seller's `message`:
+
+```python
+from ad_buyer.clients.deals_client import DealBookingPendingApproval
+
+try:
+    deal = await client.book_deal(DealBookingRequest(quote_id=quote_id))
+except DealBookingPendingApproval as held:
+    # Re-submit held.booking_request once the seller's operator has decided.
+    print(f"Held for approval {held.approval_id}")
+```
+
+The seller's approval covers the terms it was asked for, audience plan included, so a re-submission must send the same request. `held.booking_request` is the request the seller is holding.
+
+The multi-seller orchestrator keeps held bookings in `DealSelection.pending_approvals` rather than `failed_bookings`. Each one takes a deal slot and reserves its minimum spend, and keeps the request that was held in `booking_request` (with the audience plan actually sent: the original, or the degraded one after an `audience_plan_unsupported` retry, whose log is kept in `degradation_log`). Re-submit one with `MultiSellerOrchestrator.resubmit_pending_booking(entry)`, which re-posts that request and returns the outcome below. Every re-submit of one held booking carries the same idempotency key (`resubmit_idempotency_key`, stored on the entry). The seller doesn't record a held (202) answer under the key, so each re-submit is re-evaluated until the operator decides. Once one re-submit is booked, a repeat (after a timeout, or a concurrent one) gets that same deal back instead of a second booking or a `quote_already_booked` error.
+
+| `status` | Meaning |
+|---|---|
+| `booked` | Approved; `deal` holds the seller-issued deal |
+| `pending` | Still awaiting the seller's operator; try again later |
+| `already_booked` | 409 `quote_already_booked` that a replay under the key didn't resolve: the quote is booked but the deal can't be read back. Kept held, never failed; reconcile with the seller |
+| `rejected` | 409 `booking_rejected` or `proposal_rejected`; stop |
+| `expired` | 410 `quote_expired`; stop and re-quote |
+| `error` | Any other failure, including a timeout; kept held, since the seller may have booked it (the next re-submit replays it) |
+
+`DealBookingFlow` reports a run where nothing booked but a seller is holding a booking as `pending_seller_approval`, not `failed`. The booking job (`GET /bookings/{job_id}`) shows the same status and lists the held bookings in `seller_pending_approvals`; this applies to auto-approved jobs as well.
+
+Once the seller has decided, finish the job with `POST /bookings/{job_id}/resubmit`. It re-submits every held booking: approved ones become booked lines, rejected or expired ones are reported as failures, and undecided ones stay held (call it again later). The job status is updated to `completed`, `failed` or `pending_seller_approval` as for the approve endpoints. While it runs the job is `resubmitting`, and another re-submit of the same job gets HTTP 409.
+
 ### DealStore Persistence Errors
 
 The `DealsClient` and flow classes treat persistence as **best-effort**. If the `DealStore` fails (disk full, locked, etc.), the API call still succeeds --- you just lose the local record. Errors are logged but never re-raised.
