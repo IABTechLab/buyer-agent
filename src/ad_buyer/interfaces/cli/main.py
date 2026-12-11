@@ -228,7 +228,8 @@ def book(
 
 def _show_booking_result(result: dict, booked_lines: list | None = None) -> None:
     """Display booking execution result, including the seller-issued deal IDs."""
-    if result.get("status") == "success":
+    status = result.get("status")
+    if status == "success":
         console.print(
             Panel(
                 f"[green]Bookings Executed Successfully![/green]\n\n"
@@ -256,6 +257,15 @@ def _show_booking_result(result: dict, booked_lines: list | None = None) -> None
                     f"${line.cost:,.2f}",
                 )
             console.print(deals)
+    elif status == "pending_seller_approval":
+        console.print(
+            Panel(
+                "[yellow]Waiting for seller approval.[/yellow] The seller is holding "
+                "these bookings for its operator; no Deal ID is issued until they "
+                "approve.",
+                title="Pending Seller Approval",
+            )
+        )
     else:
         failures = result.get("failed") or []
         if result.get("error"):
@@ -269,6 +279,15 @@ def _show_booking_result(result: dict, booked_lines: list | None = None) -> None
         console.print(
             f"[red]Not booked:[/red] {failure.get('product_id', '')}: {_failure_reason(failure)}"
         )
+
+    pending = result.get("pending_seller_approval") or []
+    if pending:
+        console.print(f"\n[yellow]Pending seller approval ({len(pending)}):[/yellow]")
+        for entry in pending:
+            console.print(
+                f"  - {entry.get('product_id', '')} | quote {entry.get('quote_id')} | "
+                f"approval {entry.get('approval_id') or 'n/a'}"
+            )
 
 
 def _failure_reason(failure: dict) -> str:
