@@ -116,6 +116,7 @@ class TestSelectAndBookBudget:
         clients[_url("q1")].book_deal.assert_not_called()
         assert selection.failed_bookings[0]["error_code"] == "budget_exceeded"
         assert "3,400.00" in selection.failed_bookings[0]["error"]
+        assert "at 6.80 CPM" in selection.failed_bookings[0]["error"]
         assert selection.total_spend == 0.0
         assert selection.remaining_budget == 50.0
 
@@ -163,6 +164,45 @@ class TestSelectAndBookBudget:
         )
         assert len(selection.booked_deals) == 1
         assert selection.total_spend == 20.0
+
+
+class TestUncheckedSpendIsLogged:
+    """What the budget can't cap is logged, not booked silently."""
+
+    @pytest.mark.asyncio
+    async def test_unpriced_quote_with_volume_is_logged(self, orchestrator, clients, caplog):
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        selection = await _book(orchestrator, clients, [_quote("q1", None, 500_000)], budget=50.0)
+        assert len(selection.booked_deals) == 1  # unchanged: only minimum spend is checked
+        assert "Quote q1 has no CPM; budget checks only its minimum spend" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_open_volume_quote_is_logged(self, orchestrator, clients, caplog):
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        await _book(orchestrator, clients, [_quote("q1", 6.8, None)], budget=50.0)
+        assert "Quote q1 has no impression volume" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_confirmed_cost_above_the_check_is_logged(self, orchestrator, clients, caplog):
+        # Checked at $1,000 (10 CPM x 100k); the seller confirms 12 CPM ($1,200).
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        selection = await _book(
+            orchestrator,
+            clients,
+            [_quote("q1", 10.0, 100_000)],
+            budget=1_100.0,
+            booked={"q1": _deal("q1", 12.0, 100_000)},
+        )
+        assert selection.total_spend == 1_200.0
+        assert selection.remaining_budget == -100.0
+        assert "confirmed cost 1200.00, above the 1000.00 checked" in caplog.text
+        assert "remaining budget is now -100.00" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_confirmed_cost_within_the_check_is_quiet(self, orchestrator, clients, caplog):
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        await _book(orchestrator, clients, [_quote("q1", 10.0, 100_000)], budget=5_000.0)
+        assert "confirmed cost" not in caplog.text
 
 
 class TestMinimumSpendAboveCpmCost:
@@ -240,6 +280,18 @@ class TestRecommendationCostAndVolumeAgree:
     def test_consistent_line_is_unchanged(self):
         rec = _guard({"cpm": 12.0, "impressions": 100_000, "cost": 1_200.0}, _bounds())
         assert (rec.cpm, rec.impressions, rec.cost) == (12.0, 100_000, 1_200.0)
+
+    @pytest.mark.parametrize("max_cost", [0.01, 0.0])
+    def test_line_that_cant_buy_one_impression_is_rejected(self, max_cost):
+        # $0.01 at $13.50 CPM is 0.74 impressions. 0 impressions would book
+        # as an open-volume deal that the budget doesn't cap.
+        rec = _guard({"cpm": 13.5, "impressions": 500_000, "cost": 6_750.0}, _bounds(max_cost))
+        assert rec is None
+
+    def test_line_that_buys_one_impression_is_kept(self):
+        rec = _guard({"cpm": 13.5, "impressions": 500_000, "cost": 6_750.0}, _bounds(0.02))
+        assert rec.impressions == 1
+        assert _deal_cost(rec.cpm, rec.impressions) <= rec.cost
 
     @pytest.mark.parametrize(
         "item",
@@ -336,6 +388,34 @@ class TestFlowBooksAClampedLine:
         assert seen == [{"impressions": 740_740, "budget": 10_000.0}]
         assert result["booked"] == 1, result
         assert flow.state.booked_lines[0].cost <= 10_000.0
+
+
+class TestFlowDropsALineTooSmallToBook:
+    def test_one_cent_channel_budget_books_nothing(self):
+        import json
+        from unittest.mock import MagicMock
+
+        from ad_buyer.flows.deal_booking_flow import DealBookingFlow
+        from ad_buyer.models.flow_state import ChannelAllocation
+
+        flow = DealBookingFlow(
+            client=MagicMock(),
+            orchestrator=MagicMock(),
+            campaign_brief={
+                "objectives": ["awareness"],
+                "budget": 50_000.0,
+                "start_date": "2027-04-01",
+                "end_date": "2027-04-30",
+                "target_audience": {"geo": ["US"]},
+            },
+        )
+        flow.state.budget_allocations = {
+            "branding": ChannelAllocation(
+                channel="branding", budget=0.01, percentage=0.0, rationale="x"
+            )
+        }
+        line = {"product_id": "p1", "cpm": 13.5, "impressions": 500_000, "cost": 6_750.0}
+        assert flow._parse_recommendations(json.dumps([line]), "branding") == []
 
 
 class TestChatShowsOpenVolume:

@@ -1743,8 +1743,10 @@ class MultiSellerOrchestrator:
         """Select and book optimal deals from ranked quotes.
 
         Iterates through ranked quotes (best first), skipping any whose
-        minimum_spend exceeds the remaining budget, and books up to
-        ``count`` deals.
+        commitment exceeds the remaining budget, and books up to ``count``
+        deals. The commitment is the larger of the quoted cost (CPM x
+        impressions / 1000) and the minimum spend; a quote without a price
+        or a volume can only be checked on its minimum spend.
 
         When `audience_plan` and a configured `capability_client` are both
         present, the orchestrator runs the §5.7 layer 1+2 pre-flight before
@@ -1794,12 +1796,13 @@ class MultiSellerOrchestrator:
             # requests quotes in it). A quote in another currency must be
             # converted, or refused, before this point.
             quoted_cost = _deal_cost(nq.raw_cpm, nq.impressions)
-            if quoted_cost is None and nq.raw_cpm is not None:
-                # No volume (open-volume deal): only the minimum spend can
-                # be checked, so the budget does not cap this deal.
-                logger.info(
-                    "Quote %s has no impression volume; budget checks only its minimum spend %.2f",
+            if quoted_cost is None:
+                # No volume (open-volume deal) or no price: only the minimum
+                # spend can be checked, so the budget does not cap this deal.
+                logger.warning(
+                    "Quote %s has no %s; budget checks only its minimum spend %.2f",
                     nq.quote_id,
+                    "CPM" if nq.raw_cpm is None else "impression volume",
                     nq.minimum_spend,
                 )
             commitment = max(quoted_cost or 0.0, nq.minimum_spend)
@@ -1811,7 +1814,7 @@ class MultiSellerOrchestrator:
                     remaining_budget,
                 )
                 if quoted_cost is not None and quoted_cost >= nq.minimum_spend:
-                    what = f"{nq.impressions:,} impressions at {nq.raw_cpm} CPM"
+                    what = f"{nq.impressions:,} impressions at {nq.raw_cpm:,.2f} CPM"
                 else:
                     what = "minimum spend"
                 failed_bookings.append(
@@ -1872,6 +1875,18 @@ class MultiSellerOrchestrator:
                 )
                 total_spend += deal_spend
                 remaining_budget -= deal_spend
+                if deal_spend > commitment + _BUDGET_EPSILON:
+                    # The seller confirmed more than was checked (a higher
+                    # CPM or volume). The deal is booked; say so rather than
+                    # let the remaining budget go negative silently.
+                    logger.warning(
+                        "Deal %s confirmed cost %.2f, above the %.2f checked against the "
+                        "budget; remaining budget is now %.2f",
+                        deal.deal_id,
+                        deal_spend,
+                        commitment,
+                        remaining_budget,
+                    )
 
                 # Emit deal.booked event
                 await self._emit(

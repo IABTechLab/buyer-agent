@@ -15,7 +15,9 @@ the total fed to the spend ceiling -- it must cross THIS boundary:
      * cost        -> clamped to [0, max_cost]   (per-line budget ceiling)
      * impressions -> clamped to >= 0, and scaled down so cpm x impressions
                       fits the line's cost (a missing cost is computed from
-                      cpm x impressions, bounded by max_cost)
+                      cpm x impressions, bounded by max_cost). A line whose
+                      cost can't buy one impression is rejected, since 0
+                      impressions would book as an uncapped open-volume deal.
    An out-of-bounds LLM value is clamped down (or, if malformed, the item is
    rejected); it is never trusted as-is.
 
@@ -107,6 +109,8 @@ def _reconcile_volume(
       scaled down to what the cost buys at the line's CPM.
 
     A line without a CPM or a volume can't be costed and is left as is.
+    Scaling can leave 0 impressions (cost below one impression's price); the
+    caller rejects that line.
     """
     if cpm <= 0 or impressions <= 0:
         return cost, impressions
@@ -197,7 +201,19 @@ def validate_and_clamp_recommendation(
         )
         cost = bounds.max_cost
 
+    requested_impressions = impressions
     cost, impressions = _reconcile_volume(cpm, impressions, cost, bounds, channel)
+    if requested_impressions > 0 and impressions < 1:
+        # A quote with no volume books as open volume, which the budget
+        # doesn't cap: a line too small to buy one impression must not book.
+        logger.warning(
+            "Rejecting recommendation: cost %.2f doesn't buy one impression at cpm %.4f "
+            "(channel=%s)",
+            cost,
+            cpm,
+            channel,
+        )
+        return None
 
     try:
         return ProductRecommendation(
