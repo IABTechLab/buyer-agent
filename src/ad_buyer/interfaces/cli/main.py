@@ -206,6 +206,27 @@ def book(
         console.print(f"\n[green]Results saved to {output}[/green]")
 
 
+def _failure_reasons(result: dict) -> str:
+    """Why each line failed, from the flow's ``failed`` entries.
+
+    The flow reports per-line failures there (e.g. a substitute product held
+    for approval), not in ``error``, so the CLI showed "Unknown error".
+    """
+    reasons = []
+    for line in result.get("failed") or []:
+        details = line.get("details")
+        if not isinstance(details, list):
+            details = [line]
+        whys = []
+        for d in details:
+            if not isinstance(d, dict) or not (d.get("error") or d.get("error_code")):
+                continue
+            code, error = d.get("error_code"), d.get("error")
+            whys.append(f"{code}: {error}" if code and error else str(code or error))
+        reasons.append(f"{line.get('product_id', '?')}: {'; '.join(whys) or 'no reason given'}")
+    return " | ".join(reasons) or "Unknown error"
+
+
 def _show_booking_result(result: dict) -> None:
     """Display booking execution result."""
     status = result.get("status")
@@ -229,7 +250,9 @@ def _show_booking_result(result: dict) -> None:
             )
         )
     else:
-        console.print(f"[red]Booking failed:[/red] {result.get('error', 'Unknown error')}")
+        console.print(
+            f"[red]Booking failed:[/red] {result.get('error') or _failure_reasons(result)}"
+        )
 
     pending = result.get("pending_seller_approval") or []
     if pending:

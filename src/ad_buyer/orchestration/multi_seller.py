@@ -407,6 +407,26 @@ def _choose_deal_type(
     )
 
 
+def _same_product_id(a: str, b: str) -> bool:
+    """Whether two product IDs name the same product.
+
+    Surrounding spaces and case are ignored: an approved ``"prod-1 "`` (an
+    LLM artefact) that resolves to ``prod-1`` is the approved product, not
+    a substitute.
+    """
+    return a.strip().casefold() == b.strip().casefold()
+
+
+def _is_unapproved_substitute(result: SellerQuoteResult, deal_params: DealParams) -> bool:
+    """Whether ``result``'s seller was asked to quote a product other than
+    the approved one, without the caller allowing substitution."""
+    return (
+        not deal_params.allow_product_substitution
+        and result.requested_product_id is not None
+        and not _same_product_id(result.requested_product_id, deal_params.product_id)
+    )
+
+
 @dataclass
 class SellerQuoteResult:
     """Result of requesting a quote from a single seller.
@@ -423,7 +443,8 @@ class SellerQuoteResult:
         requested_product_id: The product the buyer asked THIS seller to
             quote after cross-seller product resolution. Differs from the
             approved ``DealParams.product_id`` when resolution substituted
-            an equivalent product. None when resolution did not run.
+            an equivalent product. None when resolution did not run. A
+            negotiated re-quote carries its original quote's value.
     """
 
     seller_id: str
@@ -1520,6 +1541,19 @@ class MultiSellerOrchestrator:
             cpm = nq.effective_cpm
             if cpm is None or cpm <= max_cpm or cpm > band_limit:
                 continue
+            if _is_unapproved_substitute(result, deal_params):
+                # It won't be booked without approval, so don't open a
+                # proposal the seller may accept (or queue for its
+                # operator) for a product the buyer never approved.
+                logger.info(
+                    "Not negotiating quote %s from seller %s: substitute product %s, "
+                    "not the approved %s",
+                    result.quote.quote_id,
+                    result.seller_id,
+                    result.requested_product_id,
+                    deal_params.product_id,
+                )
+                continue
 
             negotiated, record = await self._negotiate_quote(
                 seller_url=result.seller_url,
@@ -1529,6 +1563,7 @@ class MultiSellerOrchestrator:
                 # Negotiate (and re-quote) the deal type this seller was quoted.
                 deal_params=dataclasses.replace(deal_params, deal_type=result.deal_type),
                 max_cpm=max_cpm,
+                requested_product_id=result.requested_product_id,
             )
             records.append(record)
             if negotiated is not None:
@@ -1545,6 +1580,7 @@ class MultiSellerOrchestrator:
         quote_cpm: float,
         deal_params: DealParams,
         max_cpm: float,
+        requested_product_id: str | None = None,
     ) -> tuple[SellerQuoteResult | None, dict[str, Any]]:
         """Deterministically negotiate one above-ceiling quote.
 
@@ -1881,6 +1917,9 @@ class MultiSellerOrchestrator:
                 quote=requote,
                 deal_type=deal_params.deal_type,
                 error=None,
+                # The re-quote is for the product the original quote was
+                # for: keep it, so the substitute check sees it too.
+                requested_product_id=requested_product_id,
             ),
             record,
         )
@@ -2572,13 +2611,10 @@ class MultiSellerOrchestrator:
         approve it explicitly. With ``allow_product_substitution`` (or when
         resolution did not run) everything stays bookable.
         """
-        if deal_params.allow_product_substitution:
-            return ranked, []
         substituted: dict[str, str] = {
             qr.seller_url: qr.requested_product_id
             for qr in quote_results
-            if qr.requested_product_id is not None
-            and qr.requested_product_id != deal_params.product_id
+            if qr.requested_product_id is not None and _is_unapproved_substitute(qr, deal_params)
         }
         if not substituted:
             return ranked, []
@@ -2729,7 +2765,9 @@ class MultiSellerOrchestrator:
             EventType.CAMPAIGN_BOOKING_COMPLETED,
             payload={
                 "deals_booked": len(selection.booked_deals),
-                "deals_failed": len(selection.failed_bookings),
+                # A held substitute isn't a failed booking: it was never sent.
+                "deals_failed": len(selection.failed_bookings) - len(substitutions),
+                "substitutes_held": len(substitutions),
                 "deals_pending_approval": len(selection.pending_approvals),
                 "total_spend": selection.total_spend,
                 "remaining_budget": selection.remaining_budget,

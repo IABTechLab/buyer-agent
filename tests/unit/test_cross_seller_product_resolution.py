@@ -801,6 +801,8 @@ class TestSubstituteRequiresApproval:
         result = await _orchestrate(orch, params)
 
         assert [d.deal_id for d in result.selection.booked_deals] == ["DEAL-q-b"]
+        # Booked as an allowed substitute, not because nothing was checked.
+        assert result.quote_results[0].requested_product_id == "prod-ros"
 
     @pytest.mark.asyncio
     async def test_without_resolution_nothing_is_held(
@@ -822,17 +824,7 @@ class TestSubstituteRequiresApproval:
 
         assert len(result.selection.booked_deals) == 1
 
-    @pytest.mark.asyncio
-    async def test_negotiated_requote_of_a_substitute_is_held(
-        self, mock_deals_client_factory, mock_event_bus
-    ):
-        """A substitute negotiated down below the ceiling is still not booked.
-
-        The negotiated re-quote joins the pool as a fresh quote; it comes from
-        the substituted seller, so it is held like the original quote.
-        """
-        from ad_buyer.orchestration.multi_seller import InventoryRequirements
-
+    def _negotiating_orchestrator(self, deals_factory, bus, catalogs):
         negotiation_client = AsyncMock()
         negotiation_client.submit_proposal = AsyncMock(
             return_value={
@@ -842,11 +834,10 @@ class TestSubstituteRequiresApproval:
                 "counter_terms": None,
             }
         )
-        catalogs = {SELLER_B_URL: [_catalog_product(product_id="prod-ros", name="Standard ROS")]}
         orch = MultiSellerOrchestrator(
             registry_client=AsyncMock(),
-            deals_client_factory=mock_deals_client_factory,
-            event_bus=mock_event_bus,
+            deals_client_factory=deals_factory,
+            event_bus=bus,
             quote_normalizer=QuoteNormalizer(),
             quote_timeout=5.0,
             catalog_client_factory=_catalog_factory(catalogs),
@@ -854,7 +845,73 @@ class TestSubstituteRequiresApproval:
             negotiation_config=NegotiationConfig(enabled=True, band=1.5, max_rounds=3),
         )
         orch._registry.discover_sellers = AsyncMock(
-            return_value=[_seller_card("seller-b", SELLER_B_URL)]
+            return_value=[_seller_card(f"seller-{u}", u) for u in catalogs]
+        )
+        return orch, negotiation_client
+
+    async def _orchestrate_with_ceiling(self, orch, deal_params):
+        from ad_buyer.orchestration.multi_seller import InventoryRequirements
+
+        return await orch.orchestrate(
+            inventory_requirements=InventoryRequirements(
+                media_type="display", deal_types=["PD"], max_cpm=12.0
+            ),
+            deal_params=deal_params,
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_substitute_is_not_negotiated(self, mock_deals_client_factory, mock_event_bus):
+        """Negotiating a substitute the buyer won't book leaves an accepted
+        proposal (or an operator approval request) on the seller for a
+        product nobody approved. Above the ceiling, it is simply not viable."""
+        catalogs = {SELLER_B_URL: [_catalog_product(product_id="prod-ros", name="Standard ROS")]}
+        orch, negotiation_client = self._negotiating_orchestrator(
+            mock_deals_client_factory, mock_event_bus, catalogs
+        )
+        client_b = mock_deals_client_factory(SELLER_B_URL)
+        client_b.request_quote.return_value = _quote(
+            quote_id="q-high", seller_id="seller-b", product_id="prod-ros", final_cpm=14.0
+        )
+
+        result = await self._orchestrate_with_ceiling(
+            orch, _deal_params(product_id="prod-hp", product_name="HP")
+        )
+
+        negotiation_client.submit_proposal.assert_not_called()
+        assert result.negotiations == []
+        assert client_b.request_quote.call_count == 1  # no re-quote
+        assert result.selection.booked_deals == []
+        client_b.book_deal.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_approved_product_is_still_negotiated(
+        self, mock_deals_client_factory, mock_event_bus
+    ):
+        catalogs = {SELLER_A_URL: [_catalog_product(product_id="prod-a", name="Premium Display")]}
+        orch, negotiation_client = self._negotiating_orchestrator(
+            mock_deals_client_factory, mock_event_bus, catalogs
+        )
+        client_a = mock_deals_client_factory(SELLER_A_URL)
+        client_a.request_quote.side_effect = [
+            _quote(quote_id="q-high", seller_id="seller-a", product_id="prod-a", final_cpm=14.0),
+            _quote(quote_id="q-neg", seller_id="seller-a", product_id="prod-a", final_cpm=10.0),
+        ]
+        client_a.book_deal.return_value = _deal("q-neg", "prod-a", 10.0)
+
+        result = await self._orchestrate_with_ceiling(orch, _deal_params(product_id="prod-a"))
+
+        negotiation_client.submit_proposal.assert_called_once()
+        assert [d.deal_id for d in result.selection.booked_deals] == ["DEAL-q-neg"]
+
+    @pytest.mark.asyncio
+    async def test_allowed_substitute_is_negotiated_and_its_requote_keeps_the_product(
+        self, mock_deals_client_factory, mock_event_bus
+    ):
+        catalogs = {SELLER_B_URL: [_catalog_product(product_id="prod-ros", name="Standard ROS")]}
+        orch, negotiation_client = self._negotiating_orchestrator(
+            mock_deals_client_factory, mock_event_bus, catalogs
         )
         client_b = mock_deals_client_factory(SELLER_B_URL)
         client_b.request_quote.side_effect = [
@@ -862,20 +919,149 @@ class TestSubstituteRequiresApproval:
             _quote(quote_id="q-neg", seller_id="seller-b", product_id="prod-ros", final_cpm=10.0),
         ]
         client_b.book_deal.return_value = _deal("q-neg", "prod-ros", 10.0)
+        params = _deal_params(product_id="prod-hp", product_name="HP")
+        params.allow_product_substitution = True
 
-        result = await orch.orchestrate(
-            inventory_requirements=InventoryRequirements(
-                media_type="display", deal_types=["PD"], max_cpm=12.0
-            ),
-            deal_params=_deal_params(product_id="prod-hp", product_name="HP"),
-            budget=100_000.0,
-            max_deals=1,
+        result = await self._orchestrate_with_ceiling(orch, params)
+
+        negotiation_client.submit_proposal.assert_called_once()
+        requote = next(r for r in result.quote_results if r.quote and r.quote.quote_id == "q-neg")
+        assert requote.requested_product_id == "prod-ros"
+        assert [d.deal_id for d in result.selection.booked_deals] == ["DEAL-q-neg"]
+
+    def test_a_substitutes_requote_is_held_too(self):
+        """Defence in depth: a re-quote from a substituted seller (however it
+        got into the pool) is held, by seller URL and by its own product."""
+        from ad_buyer.orchestration.multi_seller import SellerQuoteResult
+
+        normalizer = QuoteNormalizer()
+        original = SellerQuoteResult(
+            seller_id="seller-b",
+            seller_url=SELLER_B_URL,
+            quote=_quote(quote_id="q-high", seller_id="seller-b", product_id="prod-ros"),
+            deal_type="PD",
+            error=None,
+            requested_product_id="prod-ros",
+        )
+        requote = SellerQuoteResult(
+            seller_id="seller-b",
+            seller_url=SELLER_B_URL,
+            quote=_quote(quote_id="q-neg", seller_id="seller-b", product_id="prod-ros"),
+            deal_type="PD",
+            error=None,
+        )
+        ranked = [normalizer.normalize_quote(requote.quote, "PD")]
+
+        bookable, held = MultiSellerOrchestrator._hold_back_substitutes(
+            ranked, [original, requote], _deal_params(product_id="prod-hp")
         )
 
-        assert result.negotiations[0]["outcome"] == "accepted"
-        assert "q-neg" in [q.quote_id for q in result.ranked_quotes]
-        assert result.selection.booked_deals == []
-        client_b.book_deal.assert_not_called()
-        held = {f["quote_id"]: f for f in result.selection.failed_bookings}
-        assert held["q-neg"]["error_code"] == "product_substitution_requires_approval"
-        assert held["q-neg"]["substitute_product_id"] == "prod-ros"
+        assert bookable == []
+        assert held[0]["quote_id"] == "q-neg"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("approved", ["prod-a ", " prod-a", "PROD-A", "Prod-A\t"])
+    async def test_spacing_or_case_in_the_approved_id_is_not_a_substitution(
+        self, mock_deals_client_factory, mock_event_bus, approved
+    ):
+        catalogs = {SELLER_A_URL: [_catalog_product(product_id="prod-a", name="Premium Display")]}
+        orch = self._setup(
+            mock_deals_client_factory,
+            mock_event_bus,
+            catalogs,
+            {
+                SELLER_A_URL: (
+                    _quote(quote_id="q-a", seller_id="seller-a", product_id="prod-a"),
+                    _deal("q-a", "prod-a"),
+                )
+            },
+        )
+
+        result = await _orchestrate(orch, _deal_params(product_id=approved))
+
+        assert result.quote_results[0].requested_product_id == "prod-a"
+        assert [d.deal_id for d in result.selection.booked_deals] == ["DEAL-q-a"]
+        assert result.selection.failed_bookings == []
+
+    @pytest.mark.asyncio
+    async def test_completion_event_counts_holds_apart_from_failures(
+        self, mock_deals_client_factory, mock_event_bus
+    ):
+        catalogs = {SELLER_B_URL: [_catalog_product(product_id="prod-ros", name="Standard ROS")]}
+        orch = self._setup(
+            mock_deals_client_factory,
+            mock_event_bus,
+            catalogs,
+            {
+                SELLER_B_URL: (
+                    _quote(quote_id="q-b", seller_id="seller-b", product_id="prod-ros"),
+                    _deal("q-b", "prod-ros"),
+                )
+            },
+        )
+
+        await _orchestrate(orch, _deal_params(product_id="prod-hp", product_name="HP"))
+
+        [payload] = [
+            c.args[0].payload
+            for c in mock_event_bus.publish.call_args_list
+            if c.args[0].event_type == EventType.CAMPAIGN_BOOKING_COMPLETED
+        ]
+        assert payload["deals_failed"] == 0
+        assert payload["substitutes_held"] == 1
+
+
+class TestCliSaysWhyALineFailed:
+    """The flow reports per-line failures in ``failed``, not ``error``, so
+    the CLI printed "Booking failed: Unknown error" for a held substitute."""
+
+    def _render(self, result):
+        from rich.console import Console
+
+        from ad_buyer.interfaces.cli import main as cli
+
+        console = Console(record=True, width=300)
+        original = cli.console
+        cli.console = console
+        try:
+            cli._show_booking_result(result)
+        finally:
+            cli.console = original
+        return console.export_text()
+
+    def test_held_substitute_reason_is_shown(self):
+        out = self._render(
+            {
+                "status": "failed",
+                "booked": 0,
+                "failed": [
+                    {
+                        "product_id": "prod-hp",
+                        "details": [
+                            {
+                                "quote_id": "q-b",
+                                "error": "substitute product 'prod-ros' (Standard ROS) instead of "
+                                "the approved 'prod-hp'; needs approval before booking",
+                                "error_code": "product_substitution_requires_approval",
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        assert "Unknown error" not in out
+        assert "prod-hp: product_substitution_requires_approval: substitute product" in out
+
+    def test_flow_error_shapes(self):
+        from ad_buyer.interfaces.cli.main import _failure_reasons
+
+        assert _failure_reasons({"failed": [{"product_id": "p1", "error": "boom"}]}) == "p1: boom"
+        assert (
+            _failure_reasons({"failed": [{"product_id": "p1", "details": [{"seller_id": "s"}]}]})
+            == "p1: no reason given"
+        )
+        assert _failure_reasons({}) == "Unknown error"
+
+    def test_explicit_error_still_wins(self):
+        out = self._render({"status": "failed", "error": "Approval step failed"})
+        assert "Booking failed: Approval step failed" in out
