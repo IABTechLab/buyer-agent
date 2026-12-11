@@ -927,6 +927,19 @@ class MultiSellerOrchestrator:
         seller: AgentCard,
         deal_params: DealParams,
     ) -> tuple[str | None, str, str | None, list[dict[str, Any]]]:
+        """Resolve the recommended product onto ONE seller's catalog (id only).
+
+        See ``_resolve_catalog_product``; this returns the product's id in
+        place of the product.
+        """
+        product, outcome, error, invalid = await self._resolve_catalog_product(seller, deal_params)
+        return (product.id if product is not None else None), outcome, error, invalid
+
+    async def _resolve_catalog_product(
+        self,
+        seller: AgentCard,
+        deal_params: DealParams,
+    ) -> tuple[Any | None, str, str | None, list[dict[str, Any]]]:
         """Resolve the recommended product onto ONE seller's own catalog.
 
         Invariant enforced: a product ID is only ever sent to the seller
@@ -954,8 +967,8 @@ class MultiSellerOrchestrator:
         ``catalog_error`` carrying the per-product reasons.
 
         Returns:
-            (resolved_product_id, outcome, error, invalid_products).
-            ``resolved_product_id`` is None when the seller must be
+            (resolved_product, outcome, error, invalid_products).
+            ``resolved_product`` is None when the seller must be
             skipped; ``error`` then holds a ``product_not_resolvable: ...``
             message for the SellerQuoteResult. ``outcome`` is one of
             "exact_id" / "name_match" / "channel_match" / "unresolved" /
@@ -1006,7 +1019,7 @@ class MultiSellerOrchestrator:
         # Tier 1: the recommended ID is native to this seller's catalog.
         for product in products:
             if product.id == deal_params.product_id:
-                return product.id, "exact_id", None, invalid_products
+                return product, "exact_id", None, invalid_products
 
         # Tier 2: equivalent product by name (case-insensitive exact).
         if deal_params.product_name:
@@ -1016,7 +1029,7 @@ class MultiSellerOrchestrator:
                 key=lambda p: p.id or "",
             )
             if named:
-                return named[0].id, "name_match", None, invalid_products
+                return named[0], "name_match", None, invalid_products
 
         # Tier 3: equivalent product by channel/ad-format. Both sides are
         # normalized through the shared alias table so the buyer's channel
@@ -1035,7 +1048,7 @@ class MultiSellerOrchestrator:
             # Deterministic, buyer-favorable pick: cheapest declared price
             # first (unpriced/on-request products sort last), then by id.
             candidates.sort(key=lambda p: (p.base_price <= 0, p.base_price, p.id or ""))
-            return candidates[0].id, "channel_match", None, invalid_products
+            return candidates[0], "channel_match", None, invalid_products
 
         return (
             None,
@@ -1049,6 +1062,96 @@ class MultiSellerOrchestrator:
     # ------------------------------------------------------------------
     # Stage 2: Request quotes in parallel
     # ------------------------------------------------------------------
+
+    async def _guard_target_overpay(
+        self,
+        client: Any,
+        quote_request: QuoteRequest,
+        quote: QuoteResponse,
+        seller_id: str,
+    ) -> QuoteResponse:
+        """Never pay the buyer's target when the seller's own price is lower.
+
+        A seller may adopt an "acceptable" ``target_cpm`` as the quoted
+        price even when its own tier price is lower (seller-agent
+        ``quote_service``), so a target above the tier price makes the buyer
+        overpay. When the quote comes back AT the target, re-quote without
+        it and keep the cheaper quote. A failed re-quote keeps the original.
+        """
+        target = quote_request.target_cpm
+        quoted = quote.pricing.final_cpm
+        if target is None or quoted is None:
+            return quote
+        quoted_money, target_money = _money_from_float(quoted), _money_from_float(target)
+        if (
+            quoted_money is None
+            or target_money is None
+            or quoted_money.amount_micros != target_money.amount_micros
+        ):
+            return quote
+        try:
+            untargeted = await asyncio.wait_for(
+                client.request_quote(quote_request.model_copy(update={"target_cpm": None})),
+                timeout=self._quote_timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - the targeted quote stands
+            logger.info(
+                "Seller %s: untargeted re-quote failed (%s); keeping %.2f",
+                seller_id,
+                exc,
+                quoted,
+            )
+            return quote
+        own_price = untargeted.pricing.final_cpm
+        if own_price is not None and own_price < quoted:
+            logger.info(
+                "Seller %s quoted the buyer's target %.2f but its own price is %.2f; "
+                "using the lower quote %s",
+                seller_id,
+                quoted,
+                own_price,
+                untargeted.quote_id,
+            )
+            return untargeted
+        return quote
+
+    async def _quote_pg_once(
+        self,
+        client: Any,
+        quote_request: QuoteRequest,
+        product: Any | None,
+    ) -> QuoteResponse:
+        """Send ONE PG quote: with the target only if it can lower the price.
+
+        A PG quote reserves the seller's capacity (seller-agent#159), so a
+        second PG quote for the same volume holds it twice and can be refused
+        for capacity (``insufficient_avails`` / ``pg_hold_limit_exceeded``).
+        So PG sends exactly one quote, and the seller's catalog decides
+        whether it carries the target:
+
+        - **Target at or above the product's list price** (catalog
+          ``base_price``): the seller can't use it to lower its price, only
+          to raise it, so the quote is sent without it.
+        - **Target below list, or no list price known** (no catalog entry,
+          unpriced product): the quote carries the target, as before, so a
+          target the seller accepts still lowers the price.
+
+        What's left: a target between the buyer's tier price and list can
+        still be adopted above the tier price; that overpay is at most the
+        tier discount.
+        """
+        list_price = getattr(product, "base_price", None) if product is not None else None
+        list_money = _money_from_float(list_price) if list_price and list_price > 0 else None
+        target_money = _money_from_float(quote_request.target_cpm)
+        if (
+            list_money is not None
+            and target_money is not None
+            and target_money.amount_micros >= list_money.amount_micros
+        ):
+            quote_request = quote_request.model_copy(update={"target_cpm": None})
+        return await asyncio.wait_for(
+            client.request_quote(quote_request), timeout=self._quote_timeout
+        )
 
     async def request_quotes_parallel(
         self,
@@ -1079,13 +1182,15 @@ class MultiSellerOrchestrator:
             # recommended product onto THIS seller's catalog before quoting.
             # Without a catalog client factory, legacy passthrough applies.
             product_id = deal_params.product_id
+            resolved_product: Any | None = None
             if self._catalog_client_factory is not None:
                 (
-                    resolved_id,
+                    resolved_product,
                     outcome,
                     resolve_error,
                     invalid_products,
-                ) = await self._resolve_product_for_seller(seller, deal_params)
+                ) = await self._resolve_catalog_product(seller, deal_params)
+                resolved_id = resolved_product.id if resolved_product is not None else None
                 await self._emit(
                     EventType.PRODUCT_RESOLUTION,
                     payload={
@@ -1136,11 +1241,19 @@ class MultiSellerOrchestrator:
                     audience_plan=deal_params.audience_plan,
                 )
 
-                # Apply timeout
-                quote = await asyncio.wait_for(
-                    client.request_quote(quote_request),
-                    timeout=self._quote_timeout,
-                )
+                if quote_request.target_cpm is not None and (
+                    (quote_request.deal_type or "").upper() == "PG"
+                ):
+                    quote = await self._quote_pg_once(client, quote_request, resolved_product)
+                else:
+                    # Apply timeout
+                    quote = await asyncio.wait_for(
+                        client.request_quote(quote_request),
+                        timeout=self._quote_timeout,
+                    )
+                    quote = await self._guard_target_overpay(
+                        client, quote_request, quote, seller.agent_id
+                    )
 
                 cpm_display = (
                     f"{quote.pricing.final_cpm:.2f}"
