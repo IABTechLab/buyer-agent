@@ -200,7 +200,11 @@ class TestBeginResubmit:
 
         job = self._job(_flow=Flow())
         booking_service.begin_resubmit(job)
-        with pytest.raises(RuntimeError):
-            await booking_service.resubmit("j", job, persist=lambda *_: None)
-        assert job["status"] == "pending_seller_approval"
+        # Same policy as an approval that raises: recorded, job failed and
+        # retryable, the claim released, the held bookings kept.
+        response = await booking_service.resubmit("j", job, persist=lambda *_: None)
+        assert response == {"status": "failed", "job_status": "failed", "error": "seller down"}
+        assert job["status"] == "failed"
+        assert job["errors"] == ["Re-submit failed: seller down"]
+        assert job["seller_pending_approvals"] == [{"quote_id": "q"}]
         assert booking_service.begin_resubmit(job) is None

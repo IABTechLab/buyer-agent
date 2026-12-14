@@ -77,8 +77,12 @@ EXPOSE 8001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -f http://localhost:8001/health || exit 1
 
+# One worker: booking jobs awaiting approval hold a live CrewAI flow in
+# process memory (services/booking_service.py), so with several workers an
+# approval routed to a different worker can't find its job. Scale with
+# more containers behind sticky routing until jobs are durable.
 CMD ["uvicorn", "ad_buyer.interfaces.api.main:app", \
      "--host", "0.0.0.0", \
      "--port", "8001", \
-     "--workers", "2", \
+     "--workers", "1", \
      "--access-log"]

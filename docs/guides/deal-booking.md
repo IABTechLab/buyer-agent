@@ -442,7 +442,7 @@ The multi-seller orchestrator keeps held bookings in `DealSelection.pending_appr
 
 `DealBookingFlow` reports a run where nothing booked but a seller is holding a booking as `pending_seller_approval`, not `failed`. The booking job (`GET /bookings/{job_id}`) shows the same status and lists the held bookings in `seller_pending_approvals`; this applies to auto-approved jobs as well.
 
-Once the seller has decided, finish the job with `POST /bookings/{job_id}/resubmit`. It re-submits every held booking: approved ones become booked lines, rejected or expired ones are reported as failures, and undecided ones stay held (call it again later). The job status is updated to `completed`, `failed` or `pending_seller_approval` as for the approve endpoints. While it runs the job is `resubmitting`, and another re-submit of the same job gets HTTP 409.
+Once the seller has decided, finish the job with `POST /bookings/{job_id}/resubmit`. It re-submits every held booking: approved ones become booked lines, rejected or expired ones are reported as failures, and undecided ones stay held (call it again later). The job status is updated to `completed`, `partially_booked`, `failed` or `pending_seller_approval` as for the approve endpoints. While it runs the job is `resubmitting`, and another re-submit or an approval of the same job gets HTTP 409. A retried approval never re-quotes a held line: it is only re-submitted.
 
 ### DealStore Persistence Errors
 
