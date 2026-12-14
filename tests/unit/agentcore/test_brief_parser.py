@@ -290,6 +290,18 @@ class TestCurrencyNamesAndMultipliers:
             ("budget $50k, Peso deals in Mexico", "Peso"),  # no "the/a" before it
             ("budget $50k for the Rupees campaign", "Rupees"),  # plural
             ("budget $50k, the Mexican Peso Pluma tour", "Peso"),  # a nationality first
+            # A capitalised word that goes with a currency, or a second currency.
+            ("budget $50k. Rupee Rate applies.", "Rupee"),
+            ("budget $50k, Rupee Value", "Rupee"),
+            ("budget $50k, Peso Budget", "Peso"),
+            ("budget $50k, the Rupee Amount", "Rupee"),
+            ("budget $50k, Peso & Dollar mix", "Peso"),
+            # The official names, with the nationality after.
+            ("budget $50k, Peso Mexicano", "Peso Mexicano"),
+            ("budget $50k, Peso Argentino", "Peso Argentino"),
+            ("budget $50k, Real Brasileiro", "Real Brasileiro"),
+            ("budget $50k, Baht Thai", "Baht Thai"),
+            ("budget $50k, Rupee Indian", "Rupee Indian"),
             # A nationality or "currency" before a name that is also a word.
             ("budget $50k, Vietnamese Dong", "Vietnamese Dong"),
             ("budget $50k, South African Rand", "South African Rand"),
@@ -447,11 +459,21 @@ class TestFlight:
             ("$50K March 1-15", "2027-03-01", "2027-03-15"),
             ("$50K 1-15 March", "2027-03-01", "2027-03-15"),
             ("$50K Dec 15 to Jan 15", "2026-12-15", "2027-01-15"),  # wraps the year
-            ("$50K Nov 1 to Nov 30", "2027-11-01", "2027-11-30"),  # Nov 2026 is over
+            ("$50K Feb 1 to Feb 12", "2027-02-01", "2027-02-12"),  # Feb 2026 is over: soon
             # The next days, weeks or months, from today.
             ("$50K next 30 days", "2026-12-08", "2027-01-06"),
             ("$50K over the next 6 weeks", "2026-12-08", "2027-01-18"),
             ("$50K for the next 3 months", "2026-12-08", "2027-03-07"),
+            # A span of months or quarters is one flight.
+            ("$50K flight March 2027 to May 2027", "2027-03-01", "2027-05-31"),
+            ("$50K from March through May 2027", "2027-03-01", "2027-05-31"),
+            ("$50K March to May", "2027-03-01", "2027-05-31"),
+            ("$50K Jun-Aug 2027", "2027-06-01", "2027-08-31"),
+            ("$50K Nov to Feb 2028", "2027-11-01", "2028-02-29"),  # wraps the year
+            ("$50K Q1 2027 to Q2 2027", "2027-01-01", "2027-06-30"),
+            ("$50K Q1 to Q2 2027", "2027-01-01", "2027-06-30"),
+            # The same period twice is one flight.
+            ("$50K Q2 2027 flight; all of Q2 2027", "2027-04-01", "2027-06-30"),
         ],
     )
     def test_flight_is_read(self, prompt, start, end):
@@ -490,6 +512,10 @@ class TestFlight:
             ("$50K next 0 days", "has no days in it"),
             ("$50K Feb 30 to Mar 5", "doesn't exist"),
             ("$50K Mar 31, 2027 to Feb 1, 2027", "ends before it starts"),
+            # Rolled into next year from just after it ended, or backwards.
+            ("$50K Nov 1 to Nov 30", "has passed this year. Give the year if it is 2027"),
+            ("$50K flight Dec 1 to Dec 7", "has passed this year"),
+            ("$50K Mar 10 to Feb 1, 2027", "Check the order of the dates"),
         ],
     )
     def test_date_that_cant_be_read_is_asked_not_defaulted(self, prompt, error):
@@ -508,12 +534,44 @@ class TestFlight:
             "$50K, top 10 brands",
             "$50K for 6 weeks",
             "$50K, March Madness campaign",
+            "$50K, 24/7/365 always-on",
         ],
     )
     def test_numbers_that_arent_dates_keep_the_default(self, prompt):
         brief = _parse(prompt)
         assert brief["start_date"] == "2027-01-01"
         assert "next full quarter" in brief["assumptions"][0]
+
+    @pytest.mark.parametrize(
+        "prompt,periods",
+        [
+            ("Q2 2027 flight; creatives due 1-15 March", '"Q2 2027" and "1-15 March"'),
+            ("Q1 2027 campaign, blackout Dec 24 to Dec 26", '"Q1 2027" and "Dec 24 to Dec 26"'),
+            ("CTV in Q3 2027, upfront negotiations May 1-15", '"Q3 2027" and "May 1-15"'),
+            ("flight Q2 2027; reporting for the next 30 days after launch", '"next 30 days"'),
+            ("run in March 2027, with a pre-launch teaser Feb 20 to Feb 28", '"March 2027"'),
+            ("Q1 2027; avoid Jan 1-3", '"Q1 2027" and "Jan 1-3"'),
+            ("Q1 2027 with 10 to 12 Jan placements", '"10 to 12 Jan"'),
+            ("Q1'27, 2 to 4 Feb activations", '"Q1\'27" and "2 to 4 Feb"'),
+            ("2 to 3 March events in Q2 2027", '"2 to 3 March" and "Q2 2027"'),
+        ],
+    )
+    def test_a_second_period_is_asked_not_planned(self, prompt, periods):
+        # The first period found used to win, so a deadline or blackout
+        # could become the flight and take the whole budget.
+        brief = _parse("budget $250k. " + prompt)
+        assert brief["start_date"] is None
+        assert brief["assumptions"] == []
+        assert "more than one period" in brief["parse_errors"][0]
+        assert periods in brief["parse_errors"][0]
+
+    @pytest.mark.parametrize(
+        "today,end",
+        [(date(2027, 1, 31), "2027-02-28"), (date(2027, 1, 28), "2027-02-27")],
+    )
+    def test_next_month_ends_a_month_on(self, today, end):
+        brief = _parse_brief_from_prompt("$50K for the next 1 month", today=today)
+        assert brief["end_date"] == end
 
     def test_invalid_iso_date_is_refused_not_a_crash(self):
         brief = _parse("$5K from 2027-02-30 to 2027-03-31")
@@ -721,6 +779,25 @@ class TestCampaignName:
         # The REST CampaignBrief allows a name of up to 100 characters.
         prompt = "Plan a CTV campaign for " + "sports fans " * 20 + "with $50K in Q1 2027"
         assert len(_parse(prompt)["name"]) == 100
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            "\U0001f44d\U0001f3fd and more",
+            "\U0001f468\u200d\U0001f469 and more",
+            "e\u0301 and more",
+        ],
+    )
+    def test_name_is_not_cut_inside_a_character(self, tail):
+        # The 100th character starts a sequence (emoji + skin tone, a ZWJ
+        # family, a letter + combining accent): drop it whole.
+        name = _parse("a" * 99 + tail)["name"]
+        assert name == "a" * 99
+
+    def test_name_is_not_cut_after_a_joiner(self):
+        # The 100th character is the zero-width joiner inside a ZWJ family.
+        name = _parse("a" * 98 + "\U0001f468\u200d\U0001f469 and more")["name"]
+        assert name == "a" * 98
 
     def test_refused_plan_name_fits_too(self):
         prompt = "Plan a CTV campaign for " + "sports fans " * 20

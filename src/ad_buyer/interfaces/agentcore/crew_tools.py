@@ -23,6 +23,8 @@ import logging
 import math
 import os
 import re
+import unicodedata
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
@@ -373,6 +375,17 @@ _NATION_NAME = re.compile(
     r"\s+(?:dong|lei|leu|leva|lev|soles|sol|rand|won|yen|pounds?|euros?|quid)\b",
     re.IGNORECASE,
 )
+# A name followed by its nationality, as currencies are officially named:
+# "Peso Mexicano", "Real Brasileiro", "Baht Thai", "Rupee Indian".
+_NAME_NATION = re.compile(
+    r"\b(?:pesos?|real|reais|baht|rupees?|rupiah|yen|won|rand|dinars?|riyals?|dirhams?|lira"
+    r"|francs?|kron[ae]|kronor|kroner|soles|sol)\s+(?:mexican[oa]?|argentin[oa]|argentine"
+    r"|argentinian|brasileiro|brazilian|chilen[oa]|chilean|colombian[oa]?|uruguay[oa]"
+    r"|uruguayan|cuban[oa]?|filipin[oa]|philippine|dominican[oa]?|peruan[oa]|peruvian|thai"
+    r"|indian|pakistani|nepalese|nepali|indonesian|japanese|korean|south\s+african|turkish"
+    r"|swiss|swedish|norwegian|danish|kuwaiti|saudi|emirati|moroccan)\b",
+    re.IGNORECASE,
+)
 # A capitalised singular name is a brand or a person, not the currency, only
 # when it's part of a name ("Peso Pluma", "Sterling Bank") or "the/a <Name>
 # <noun>" ("the Rupee card", "a Lira guitar"). Nouns that go with a currency
@@ -498,7 +511,7 @@ _MONTH_CAPITALISED = "|".join(
 _DATE_LIKE = re.compile(
     r"(?-i:\b(?:" + _MONTH_CAPITALISED + r")\b\.?\s+\d{1,2}(?:st|nd|rd|th)?\b"
     r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:" + _MONTH_CAPITALISED + r")\b)"
-    r"|\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b\d{1,2}/\d{1,2}/(?:\d{4}|\d{2})\b|\b\d{4}-\d{2}-\d{2}\b"
     r"|\b(?:next|coming|following)\s+(?:few|couple(?:\s+of)?|several)\s+(?:days|weeks|months)\b",
     re.IGNORECASE,
 )
@@ -626,7 +639,14 @@ def _is_brand(prompt: str, m: re.Match) -> bool:
     ):
         return False  # "all Baht", "Indian Rupee Card": a cue, a nationality, or can't tell
     next_word = after.group(1)
-    if next_word == "&" or (next_word[0].isupper() and next_word[1:].islower()):
+    if next_word.lower() in _CURRENCY_NOUNS:
+        return False  # "Rupee Rate", "Peso Budget", "the Rupee Amount"
+    if next_word == "&":
+        partner = re.match(r"^[ \t]*&[ \t]*([A-Za-z]+)", prompt[m.end() : m.end() + _BEFORE_WINDOW])
+        if partner and partner.group(1).lower() in _CURRENCY_NAMES:
+            return False  # "Peso & Dollar mix": two currencies, not "Shilling & Co"
+        return True
+    if next_word[0].isupper() and next_word[1:].islower():
         return True  # "Peso Pluma", "Sterling Bank", "Shilling & Co"; not "Baht CTV"
     return bool(_ARTICLE_BEFORE.search(before)) and next_word.lower() not in _CURRENCY_NOUNS
 
@@ -647,6 +667,7 @@ def _other_currencies(prompt: str) -> list[str]:
         if not _is_brand(prompt, m):
             found.append(m.group(0))
     found += [" ".join(m.group(0).split()) for m in _NATION_NAME.finditer(prompt)]
+    found += [" ".join(m.group(0).split()) for m in _NAME_NATION.finditer(prompt)]
     for m in _IN_CURRENCY.finditer(prompt):
         what = m.group("what")
         if what.upper() in _ISO_4217 - {"USD"} or what.lower() in _CURRENCY_NAMES:
@@ -846,6 +867,25 @@ def _day_range(
         return None, f"The flight {text} has a date that doesn't exist. Give real dates."
     if start > end:
         return None, f"The flight {text} ends before it starts. Give the start date first."
+    if wraps and not all(years) and end - start > _ROLL_FORWARD_LIMIT:
+        # "Mar 10 to Feb 1, 2027": more likely written backwards than an
+        # eleven-month flight across the year end.
+        return None, (
+            f"The flight {text} would run from {start.isoformat()} to {end.isoformat()}. "
+            "Check the order of the dates, or give both years."
+        )
+    if not any(years) and end < today:
+        # This year's dates have passed. Soon after, next year's are more
+        # likely a slip than the plan ("Dec 1 to Dec 10" on Dec 14).
+        try:
+            next_start = start.replace(year=start.year + 1)
+        except ValueError:
+            next_start = None
+        if next_start is not None and next_start - today > _ROLL_FORWARD_LIMIT:
+            return None, (
+                f"The flight {text} has passed this year. Give the year if it is "
+                f"{next_start.year}, or the dates meant."
+            )
     try:
         return _upcoming(start, end, today, any(years)), None
     except ValueError:  # Feb 29 moved to a year without one
@@ -857,8 +897,10 @@ def _relative_flight(count: int, unit: str, today: date) -> tuple[date, date]:
     if unit.lower() == "month":
         month = today.month - 1 + count
         year, month = today.year + month // 12, month % 12 + 1
-        day = min(today.day, calendar.monthrange(year, month)[1])
-        return today, date(year, month, day) - timedelta(days=1)
+        last_day = calendar.monthrange(year, month)[1]
+        if today.day > last_day:  # Jan 31 + 1 month: to the end of February
+            return today, date(year, month, last_day)
+        return today, date(year, month, today.day) - timedelta(days=1)
     days = count * (7 if unit.lower() == "week" else 1)
     return today, today + timedelta(days=days - 1)
 
@@ -875,64 +917,31 @@ def _parse_flight_detail(prompt: str, today: date) -> tuple[tuple[date, date] | 
     days and months ("Jan 5 to Feb 12", "January 5, 2027 to March 31, 2027",
     "5 Jan to 12 Feb", "March 1-15"), the next days, weeks or months ("next
     30 days"), a quarter with or without a year ("Q1 2027", "Q1'27", "Q3"),
-    and a month with or without a year ("March 2027", "in June"). Without a
-    year, the next period that hasn't ended is used. A range with an invalid
-    date, or that ends before it starts, is refused with a reason rather
-    than replaced with a default, and so is a date written in a form not
-    read here ("launch Jan 5"). ``(None, None)``: no flight stated.
+    a month with or without a year ("March 2027", "in June"), and a span of
+    months or quarters ("March 2027 to May 2027", "from March through May
+    2027", "Q1 to Q2 2027"). Without a year, the next period that hasn't
+    ended is used.
+
+    Every period in the brief is read, not just the first. When they
+    differ ("Q2 2027 flight; creatives due 1-15 March"), the brief is asked
+    which one is the flight rather than planned on a guess. A range with an
+    invalid date, or that ends before it starts, is refused with a reason
+    rather than replaced with a default, and so is a date written in a form
+    not read here ("launch Jan 5"). ``(None, None)``: no flight stated.
     """
-    m = _DATE_RANGE.search(prompt)
-    if m:
-        try:
-            start, end = date.fromisoformat(m.group(1)), date.fromisoformat(m.group(2))
-        except ValueError:
-            return None, (
-                f"The flight {m.group(0)} has a date that doesn't exist. "
-                "Give real dates as YYYY-MM-DD."
-            )
-        if start > end:
-            return None, (
-                f"The flight {m.group(0)} ends before it starts. Give the start date first."
-            )
-        return (start, end), None
-
-    for m in _MONTH_DAY_RANGE.finditer(prompt):
-        month1, day1, year1, month2, day2, year2 = m.groups()
-        if "may" in (month1, month2):
-            continue  # "this may 5 to 10 percent": the verb, not May
-        return _day_range(m.group(0), (month1, month2), (day1, day2), (year1, year2), today)
-    for m in _DAY_MONTH_RANGE.finditer(prompt):
-        day1, month1, year1, day2, month2, year2 = m.groups()
-        if "may" in (month1, month2):
-            continue
-        return _day_range(m.group(0), (month1, month2), (day1, day2), (year1, year2), today)
-
-    m = _RELATIVE_FLIGHT.search(prompt)
-    if m:
-        if int(m.group(1)) == 0:
-            return None, f'The flight "{m.group(0)}" has no days in it. Give a start and an end.'
-        return _relative_flight(int(m.group(1)), m.group(2), today), None
-
-    m = _QUARTER.search(prompt)
-    if m:
-        q = int(m.group(1))
-        year_text = m.group(2)
-        if not year_text:
-            year = today.year
-        elif len(year_text) == 2:
-            year = 2000 + int(year_text)
-        else:
-            year = int(year_text)
-        start = date(year, 3 * q - 2, 1)
-        return _upcoming(start, _month_end(year, 3 * q), today, bool(year_text)), None
-
-    m = _MONTH_WITH_YEAR.search(prompt) or _MONTH_AFTER_PREP.search(prompt)
-    if m:
-        month = _month_number(m.group(1))
-        year_text = m.group(2) if m.re is _MONTH_WITH_YEAR else None
-        year = int(year_text) if year_text else today.year
-        flight = _upcoming(date(year, month, 1), _month_end(year, month), today, bool(year_text))
-        return flight, None
+    periods = _flight_periods(prompt, today)
+    errors = [p for p in periods if p.error]
+    if errors:
+        return None, errors[0].error
+    flights = list(dict.fromkeys(p.dates for p in periods))
+    if len(flights) > 1:
+        named = " and ".join(f'"{p.text}"' for p in periods[:3])
+        return None, (
+            f"The request gives more than one period: {named}. Say which one is the flight, "
+            'for example "flight 2027-04-01 to 2027-06-30".'
+        )
+    if flights:
+        return flights[0], None
 
     m = _DATE_LIKE.search(prompt)
     if m:
@@ -941,6 +950,198 @@ def _parse_flight_detail(prompt: str, today: date) -> tuple[tuple[date, date] | 
             'for example "2027-01-05 to 2027-02-12" or "Jan 5 to Feb 12".'
         )
     return None, None
+
+
+@dataclass
+class _Period:
+    """A period read from the brief: its text and span, and its dates or why not."""
+
+    text: str
+    start: int
+    end: int
+    dates: tuple[date, date] | None = None
+    error: str | None = None
+    # Months (first, last) and year, for a month or quarter that can join a
+    # span ("March 2027 to May 2027"); None for other periods.
+    months: tuple[int, int] | None = None
+    year: int | None = None
+
+
+# "March to May", "Jun-Aug 2027", "from Nov through Feb 2028": a span of
+# months, with the year (if any) after the last one.
+_MONTH_SPAN = re.compile(
+    r"\b" + _MONTH_NAME + _RANGE_TO + r"(" + _MONTH_ALT + r")\b\.?(?:\s+(\d{4})\b)?",
+    re.IGNORECASE,
+)
+_SPAN_JOIN = re.compile(r"^" + _RANGE_TO + r"$", re.IGNORECASE)
+# A yearless range that rolls into next year this far ahead is more likely
+# a slip (a range that just ended, or written backwards) than a plan.
+_ROLL_FORWARD_LIMIT = timedelta(days=183)
+
+
+def _month_period(m: re.Match, months: tuple[int, int], year_text: str | None, today: date):
+    year = int(year_text) if year_text else None
+    if year_text and len(year_text) == 2:
+        year = 2000 + int(year_text)
+    y = year if year is not None else today.year
+    start, end = date(y, months[0], 1), _month_end(y, months[1])
+    return _Period(
+        m.group(0).strip(),
+        m.start(),
+        m.end(),
+        dates=_upcoming(start, end, today, year is not None),
+        months=months,
+        year=year,
+    )
+
+
+def _span_dates(
+    months: tuple[int, int], years: tuple[int | None, int | None], today: date
+) -> tuple[tuple[date, date] | None, bool]:
+    """Dates for a span of months, filling in a missing year: ``(dates, ok)``.
+
+    A span that wraps the year end ("Nov to Feb") ends the year after it
+    starts. ``ok`` is False when it ends before it starts.
+    """
+    first, last = months
+    wraps = last < first
+    y1, y2 = years
+    if y1 is None and y2 is None:
+        y1 = today.year
+        y2 = y1 + wraps
+    elif y1 is None:
+        y1 = y2 - wraps
+    elif y2 is None:
+        y2 = y1 + wraps
+    start, end = date(y1, first, 1), _month_end(y2, last)
+    if start > end:
+        return None, False
+    return _upcoming(start, end, today, any(y is not None for y in years)), True
+
+
+def _flight_periods(prompt: str, today: date) -> list[_Period]:
+    """Every period in the brief, in order, with month or quarter spans joined."""
+    periods: list[_Period] = []
+
+    def free(m: re.Match) -> bool:
+        return not any(m.start() < p.end and p.start < m.end() for p in periods)
+
+    for m in _DATE_RANGE.finditer(prompt):
+        period = _Period(m.group(0), m.start(), m.end())
+        try:
+            start, end = date.fromisoformat(m.group(1)), date.fromisoformat(m.group(2))
+        except ValueError:
+            period.error = (
+                f"The flight {m.group(0)} has a date that doesn't exist. "
+                "Give real dates as YYYY-MM-DD."
+            )
+        else:
+            if start > end:
+                period.error = (
+                    f"The flight {m.group(0)} ends before it starts. Give the start date first."
+                )
+            else:
+                period.dates = (start, end)
+        periods.append(period)
+
+    for m in _MONTH_DAY_RANGE.finditer(prompt):
+        month1, day1, year1, month2, day2, year2 = m.groups()
+        if "may" in (month1, month2) or not free(m):
+            continue  # "this may 5 to 10 percent": the verb, not May
+        dates, error = _day_range(m.group(0), (month1, month2), (day1, day2), (year1, year2), today)
+        periods.append(_Period(m.group(0), m.start(), m.end(), dates, error))
+    for m in _DAY_MONTH_RANGE.finditer(prompt):
+        day1, month1, year1, day2, month2, year2 = m.groups()
+        if "may" in (month1, month2) or not free(m):
+            continue
+        dates, error = _day_range(m.group(0), (month1, month2), (day1, day2), (year1, year2), today)
+        periods.append(_Period(m.group(0), m.start(), m.end(), dates, error))
+
+    for m in _RELATIVE_FLIGHT.finditer(prompt):
+        if not free(m):
+            continue
+        period = _Period(m.group(0), m.start(), m.end())
+        if int(m.group(1)) == 0:
+            period.error = f'The flight "{m.group(0)}" has no days in it. Give a start and an end.'
+        else:
+            period.dates = _relative_flight(int(m.group(1)), m.group(2), today)
+        periods.append(period)
+
+    for m in _MONTH_SPAN.finditer(prompt):
+        name1, name2, year_text = m.groups()
+        if "may" in (name1, name2) or not free(m):
+            continue
+        months = (_month_number(name1), _month_number(name2))
+        dates, ok = _span_dates(months, (None, int(year_text) if year_text else None), today)
+        error = None if ok else f"The flight {m.group(0)} ends before it starts."
+        periods.append(
+            _Period(m.group(0), m.start(), m.end(), dates, error, months=months, year=None)
+        )
+    for m in _QUARTER.finditer(prompt):
+        if free(m):
+            q = int(m.group(1))
+            periods.append(_month_period(m, (3 * q - 2, 3 * q), m.group(2), today))
+    for m in _MONTH_WITH_YEAR.finditer(prompt):
+        if free(m):
+            month = _month_number(m.group(1))
+            periods.append(_month_period(m, (month, month), m.group(2), today))
+    for m in _MONTH_AFTER_PREP.finditer(prompt):
+        name = m.group(1)
+        if free(m) and name != "may":
+            month = _month_number(name)
+            periods.append(_month_period(m, (month, month), None, today))
+
+    periods.sort(key=lambda p: p.start)
+    return _join_spans(prompt, periods, today)
+
+
+def _join_spans(prompt: str, periods: list[_Period], today: date) -> list[_Period]:
+    """Join "<month or quarter> to <month or quarter>" into one period."""
+    joined: list[_Period] = []
+    for period in periods:
+        prev = joined[-1] if joined else None
+        if (
+            prev is not None
+            and prev.months
+            and period.months
+            and _SPAN_JOIN.match(prompt[prev.end : period.start])
+        ):
+            months = (prev.months[0], period.months[1])
+            text = prompt[prev.start : period.end]
+            span = _Period(text, prev.start, period.end, months=months, year=None)
+            dates, ok = _span_dates(months, (prev.year, period.year), today)
+            if ok:
+                span.dates = dates
+            else:
+                span.error = f"The flight {text} ends before it starts. Give the start first."
+            joined[-1] = span
+            continue
+        joined.append(period)
+    return joined
+
+
+def _capped_name(prompt: str) -> str:
+    """The prompt cut to ``_NAME_MAX`` characters, never inside a character
+    sequence: a cut before a modifier, joiner or combining mark drops the
+    partial sequence too ("👍🏽" isn't left as "👍")."""
+    if len(prompt) <= _NAME_MAX:
+        return prompt
+    cut = _NAME_MAX
+    # Step back while the first character dropped belongs to the one before.
+    while cut > 0 and (_joins_previous(prompt[cut]) or prompt[cut - 1] == "\u200d"):
+        cut -= 1
+    return prompt[:cut]
+
+
+def _joins_previous(ch: str) -> bool:
+    """Whether a character attaches to the one before it (a skin tone, a
+    variation selector, a zero-width joiner, a combining mark)."""
+    return (
+        "\U0001f3fb" <= ch <= "\U0001f3ff"
+        or "\ufe00" <= ch <= "\ufe0f"
+        or ch == "\u200d"
+        or unicodedata.category(ch) in ("Mn", "Me")
+    )
 
 
 def _flight_has_ended(end_date: Any, today: date | None = None) -> bool:
@@ -962,7 +1163,7 @@ def _validation_failed(
 ) -> dict[str, Any]:
     """A plan refused before the crews run, with the reason(s)."""
     return {
-        "campaign_name": brief.get("name") or prompt[:_NAME_MAX],
+        "campaign_name": brief.get("name") or _capped_name(prompt),
         "total_budget": total_budget,
         "flight": flight,
         "status": "validation_failed",
@@ -1020,7 +1221,7 @@ def _parse_brief_from_prompt(prompt: str, today: date | None = None) -> dict:
         audience = am.group(1).strip()
 
     brief: dict[str, Any] = {
-        "name": prompt[:_NAME_MAX],
+        "name": _capped_name(prompt),
         "objectives": ["awareness", "consideration"],
         "budget": budget,
         "start_date": flight[0].isoformat() if flight else None,
