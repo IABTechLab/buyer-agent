@@ -153,6 +153,57 @@ def _revalidate(body: dict) -> WireNegotiationMessage:
 
 class TestQuoteIdOnTheNegotiationWire:
     @pytest.mark.asyncio
+    async def test_opening_proposal_body_carries_the_quote_id(self):
+        """``POST /proposals`` names the quote the proposal is about.
+
+        An outright accept of the opening proposal has no later message to
+        carry the quote id, so a seller that indexes accepted proposals by
+        quote (seller-agent #199) can only do so if the OPENING call names
+        it. Without it, booking the quote strikes the quoted price.
+        """
+        capture = _BodyCapture()
+        client = NegotiationClient()
+
+        with _patched_httpx(
+            capture.handler({"proposal_id": "prop-001", "recommendation": "accept"})
+        ):
+            await client.submit_proposal(
+                seller_url=SELLER_URL,
+                product_id="prod-display-001",
+                deal_type="PD",
+                price=TARGET,
+                impressions=500_000,
+                start_date="2026-08-01",
+                end_date="2026-08-31",
+                quote_id=QUOTE_ID,
+            )
+
+        assert capture.last["quote_id"] == QUOTE_ID
+        assert capture.last["product_id"] == "prod-display-001"
+        assert capture.last["price"] == TARGET
+
+    @pytest.mark.asyncio
+    async def test_opening_proposal_without_a_quote_omits_the_field(self):
+        """Additive: a proposal with no quote in hand sends the old body."""
+        capture = _BodyCapture()
+        client = NegotiationClient()
+
+        with _patched_httpx(
+            capture.handler({"proposal_id": "prop-001", "recommendation": "accept"})
+        ):
+            await client.submit_proposal(
+                seller_url=SELLER_URL,
+                product_id="prod-display-001",
+                deal_type="PD",
+                price=TARGET,
+                impressions=500_000,
+                start_date="2026-08-01",
+                end_date="2026-08-31",
+            )
+
+        assert "quote_id" not in capture.last
+
+    @pytest.mark.asyncio
     async def test_opening_message_body_carries_the_quote_id(self):
         """start_negotiation sends quote_id, and records it on the session."""
         capture = _BodyCapture()
@@ -385,11 +436,12 @@ def negotiation_client():
     return client
 
 
-# Legacy post-agreement mode: re-quote at the agreed price and book the fresh
-# quote. The equality guard under test below lives on this path; the default
-# mode books the ORIGINAL quote id and the seller strikes the agreed price
-# (see test_orchestrator_negotiation.py).
-LEGACY_REQUOTE = NegotiationConfig(requote_after_agreement=True)
+# Re-quote post-agreement mode (the default): re-quote at the agreed price and
+# book the fresh quote. The equality guard under test below lives on this
+# path. Spelled out so these tests keep meaning the same thing if the default
+# ever flips to book-original (where the post-booking ``booked_price_mismatch``
+# guard in select_and_book takes over; see test_orchestrator_negotiation.py).
+REQUOTE = NegotiationConfig(requote_after_agreement=True)
 
 
 def _orchestrator(
@@ -454,7 +506,7 @@ class TestBookedPriceEqualsAgreedPrice:
             deals_client_factory,
             event_bus,
             negotiation_client,
-            config=LEGACY_REQUOTE,
+            config=REQUOTE,
         )
 
         assert len(result.selection.booked_deals) == 1
@@ -485,7 +537,7 @@ class TestBookedPriceEqualsAgreedPrice:
             deals_client_factory,
             event_bus,
             negotiation_client,
-            config=LEGACY_REQUOTE,
+            config=REQUOTE,
         )
 
         assert result.selection.booked_deals == []
@@ -516,7 +568,7 @@ class TestBookedPriceEqualsAgreedPrice:
             deals_client_factory,
             event_bus,
             negotiation_client,
-            config=LEGACY_REQUOTE,
+            config=REQUOTE,
         )
 
         # Under the ceiling, so the ceiling guard alone would NOT have caught it.
@@ -545,7 +597,7 @@ class TestBookedPriceEqualsAgreedPrice:
             deals_client_factory,
             event_bus,
             negotiation_client,
-            config=LEGACY_REQUOTE,
+            config=REQUOTE,
         )
 
         client.book_deal.assert_not_awaited()
@@ -579,7 +631,7 @@ class TestBookedPriceEqualsAgreedPrice:
             deals_client_factory,
             event_bus,
             negotiation_client,
-            config=LEGACY_REQUOTE,
+            config=REQUOTE,
         )
 
         # The premise: a bit-exact float `!=` WOULD have refused this booking.
@@ -611,7 +663,7 @@ class TestBookedPriceEqualsAgreedPrice:
             deals_client_factory,
             event_bus,
             negotiation_client,
-            config=LEGACY_REQUOTE,
+            config=REQUOTE,
         )
 
         # Under the ceiling, so the ceiling guard alone would NOT have caught it.
@@ -643,7 +695,7 @@ class TestBookedPriceEqualsAgreedPrice:
             deals_client_factory,
             event_bus,
             negotiation_client,
-            config=LEGACY_REQUOTE,
+            config=REQUOTE,
         )
 
         assert AGREED + 0.001 <= CEILING
@@ -676,7 +728,7 @@ class TestCeilingGuardStaysIndependent:
             deals_client_factory,
             event_bus,
             negotiation_client,
-            config=LEGACY_REQUOTE,
+            config=REQUOTE,
         )
 
         assert result.selection.booked_deals == []
@@ -699,7 +751,7 @@ class TestCeilingGuardStaysIndependent:
             deals_client_factory,
             event_bus,
             negotiation_client,
-            config=LEGACY_REQUOTE,
+            config=REQUOTE,
         )
 
         assert result.selection.booked_deals == []
@@ -729,3 +781,6 @@ class TestOrchestratorSendsTheQuoteIdItNegotiatedAbout:
         assert sessions, "negotiation ran without any message-surface call"
         for session in sessions:
             assert session.quote_id == QUOTE_ID
+        # The opening proposal names it too (seller-agent #199 indexes an
+        # outright accept from this field).
+        assert negotiation_client.submit_proposal.call_args.kwargs["quote_id"] == QUOTE_ID

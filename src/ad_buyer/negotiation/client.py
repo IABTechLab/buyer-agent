@@ -87,6 +87,7 @@ class NegotiationClient:
         agency_id: str | None = None,
         advertiser_id: str | None = None,
         agent_url: str | None = None,
+        quote_id: str | None = None,
     ) -> dict[str, Any]:
         """Submit a proposal to open a proposal-led negotiation.
 
@@ -113,6 +114,13 @@ class NegotiationClient:
             end_date: Flight end (ISO date string).
             buyer_id / agency_id / advertiser_id / agent_url: Optional
                 buyer identity fields per the seller's ProposalRequest.
+            quote_id: The quote this proposal is about, when the buyer
+                holds one. A seller that indexes accepted proposals by
+                quote (seller-agent #199) needs it on the OPENING call: an
+                outright accept has no later message to carry it, and
+                without it booking that quote strikes the quoted price,
+                not the accepted one. Omitted entirely when None; sellers
+                that predate the field ignore it.
 
         Returns:
             The seller's proposal response as a dict.
@@ -134,6 +142,8 @@ class NegotiationClient:
             payload["advertiser_id"] = advertiser_id
         if agent_url is not None:
             payload["agent_url"] = agent_url
+        if quote_id is not None:
+            payload["quote_id"] = quote_id
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             response = await client.post(url, json=payload, headers=self._build_headers())

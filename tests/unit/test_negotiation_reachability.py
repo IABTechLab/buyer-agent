@@ -18,7 +18,9 @@ These tests pin the fix:
    BOTH distinct values (ceiling -> max_cpm, target -> target_cpm).
 2. The forcing-proof attempt-7 scenario shape (target $25 / ceiling $32 vs
    a $35-list, $28-floor seller) actually ENTERS Stage 3.5 (negotiation
-   events emitted) and books at <= the ceiling.
+   events emitted) and books at <= the ceiling, in both booking modes and
+   against both seller behaviours (counter then accept, which seller main
+   indexes by quote; outright accept, which it does not).
 3. A brief WITHOUT an explicit split preserves the previous behavior:
    both values fall back to ``rec.cpm``.
 
@@ -45,6 +47,7 @@ from ad_buyer.models.flow_state import ExecutionStatus, ProductRecommendation
 from ad_buyer.orchestration.multi_seller import (
     DealSelection,
     MultiSellerOrchestrator,
+    NegotiationConfig,
     OrchestrationResult,
 )
 from ad_buyer.registry.models import AgentCard, TrustLevel
@@ -55,6 +58,10 @@ LIST_PRICE = 35.0  # seller's list/base CPM (CTV Premium Streaming shape)
 FLOOR = 28.0  # seller's negotiation floor
 CEILING = 32.0  # brief kpis.max_cpm_usd
 TARGET = 25.0  # brief kpis.target_cpm_usd (below the floor -> refused)
+
+# Book-original mode: book the ORIGINAL quote and rely on the seller striking
+# the agreed price. Not the default; see NegotiationConfig.
+BOOK_ORIGINAL = NegotiationConfig(requote_after_agreement=False)
 
 
 # ---------------------------------------------------------------------------
@@ -151,16 +158,40 @@ class GrantOrListDealsClient:
 
 
 class FloorCounterNegotiationClient:
-    """Negotiation surface that counters every proposal at the seller floor."""
+    """Negotiation surface modelling seller ``main`` (2c033b1) two ways.
 
-    def __init__(self, agreed_cpms: dict | None = None):
+    ``outright_accept=False`` (default): counter every proposal at the seller
+    floor. The buyer accepts that counter, and the seller indexes the
+    accepted negotiation by quote (``negotiation_by_quote``), because the
+    counter opened a ``NegotiationHistory`` that ``_persist_negotiation``
+    writes. Booking the original quote then strikes the agreed price.
+
+    ``outright_accept=True``: accept the buyer's opening proposal as-is.
+    Seller ``main`` stores only the proposal in that case
+    (``negotiation_service.submit_proposal`` persists a negotiation only when
+    a counter opened one), so NOTHING is indexed by quote and booking the
+    original quote strikes the QUOTED price. This is the behaviour every live
+    run of #174 hit.
+    """
+
+    def __init__(self, agreed_cpms: dict | None = None, *, outright_accept: bool = False):
         self.proposals = []
         self.accepted = []
         self.declined = []
         self._agreed_cpms: dict[str, float] = agreed_cpms if agreed_cpms is not None else {}
+        self._outright_accept = outright_accept
 
     async def submit_proposal(self, **kwargs):
         self.proposals.append(kwargs)
+        if self._outright_accept:
+            # Accepted outright: only the proposal is stored; no negotiation
+            # record, no negotiation_by_quote pointer.
+            return {
+                "proposal_id": "prop-1",
+                "recommendation": "accept",
+                "status": "accepted",
+                "counter_terms": None,
+            }
         return {
             "proposal_id": "prop-1",
             "recommendation": "counter",
@@ -179,7 +210,7 @@ class FloorCounterNegotiationClient:
 
     async def accept(self, session):
         self.accepted.append(session)
-        # An accepted negotiation indexes the agreed price under the quote it
+        # Accepting a COUNTER indexes the agreed price under the quote it
         # concerns, which the deals surface honors at booking.
         if session.quote_id is not None:
             self._agreed_cpms[session.quote_id] = session.current_seller_price
@@ -355,7 +386,7 @@ class TestBriefPriceSplitReachesOrchestrator:
 
 
 class TestStage35ReachableEndToEnd:
-    def _run_flow(self):
+    def _run_flow(self, *, config: NegotiationConfig | None = None, outright_accept: bool = False):
         """brief target 25 / ceiling 32 vs $35-list, $28-floor seller."""
         clients: list[GrantOrListDealsClient] = []
         quote_cpms: dict[str, float] = {}
@@ -369,23 +400,27 @@ class TestStage35ReachableEndToEnd:
             return client
 
         bus = RecordingBus()
-        negotiation_client = FloorCounterNegotiationClient(agreed_cpms=agreed_cpms)
+        negotiation_client = FloorCounterNegotiationClient(
+            agreed_cpms=agreed_cpms, outright_accept=outright_accept
+        )
         orchestrator = MultiSellerOrchestrator(
             registry_client=FakeRegistry(),
             deals_client_factory=factory,
             event_bus=bus,
             negotiation_client=negotiation_client,
+            negotiation_config=config or NegotiationConfig(),
         )
         flow = _flow(orchestrator, _brief(kpis=_split_kpis()), _rec(cpm=CEILING))
         result = flow.approve_all()
         return flow, result, clients, bus, negotiation_client
 
     def test_negotiation_fires_and_books_at_or_below_ceiling(self):
+        """Default (re-quote) mode against the counter-at-floor seller."""
         flow, result, clients, bus, negotiation_client = self._run_flow()
 
         # The RFQ carried the brief TARGET (below floor) -> quote at list.
-        first_quote = [q for c in clients for q in c.quote_requests][0]
-        assert first_quote.target_cpm == TARGET
+        quote_requests = [q for c in clients for q in c.quote_requests]
+        assert quote_requests[0].target_cpm == TARGET
 
         # Stage 3.5 actually fired: proposal opened at the target.
         assert len(negotiation_client.proposals) == 1
@@ -396,23 +431,78 @@ class TestStage35ReachableEndToEnd:
         assert EventType.NEGOTIATION_STARTED in types
         assert EventType.NEGOTIATION_CONCLUDED in types
 
-        # Booked on the ORIGINAL quote; the seller struck the agreed floor,
-        # under the ceiling. No re-quote was requested.
+        # Re-quoted at the agreed floor and booked the FRESH quote, under
+        # the ceiling.
         assert result["status"] == "success"
         assert result["booked"] == 1
         booked = flow.state.booked_lines[0]
         assert booked.cpm == FLOOR
         assert booked.cpm <= CEILING
-        quote_requests = [q for c in clients for q in c.quote_requests]
-        assert len(quote_requests) == 1
+        assert len(quote_requests) == 2
+        assert quote_requests[1].target_cpm == FLOOR
         booking_requests = [b for c in clients for b in c.booking_requests]
-        assert [b.quote_id for b in booking_requests] == ["q-1"]
+        assert [b.quote_id for b in booking_requests] == ["q-2"]
 
     def test_negotiated_booking_never_at_list_price(self):
         flow, result, clients, bus, negotiation_client = self._run_flow()
         booked = flow.state.booked_lines[0]
         assert booked.cpm != LIST_PRICE
         assert booked.cost == pytest.approx(1_000_000 * FLOOR / 1000.0)
+
+    def test_book_original_mode_against_an_indexing_seller_books_the_original_quote(self):
+        """The counter was accepted, so the seller indexed it by quote: booking
+        the ORIGINAL quote strikes the agreed floor. No re-quote."""
+        flow, result, clients, bus, negotiation_client = self._run_flow(config=BOOK_ORIGINAL)
+
+        assert result["status"] == "success"
+        assert result["booked"] == 1
+        booked = flow.state.booked_lines[0]
+        assert booked.cpm == FLOOR
+        quote_requests = [q for c in clients for q in c.quote_requests]
+        assert len(quote_requests) == 1
+        booking_requests = [b for c in clients for b in c.booking_requests]
+        assert [b.quote_id for b in booking_requests] == ["q-1"]
+
+    def test_book_original_mode_against_an_outright_accept_is_flagged_not_booked(self):
+        """Siraj's live finding: the seller accepted the opening $25 outright,
+        indexed nothing, and struck the quoted $35 when the original quote
+        was booked. The deal exists but is reported, not counted as booked."""
+        flow, result, clients, bus, negotiation_client = self._run_flow(
+            config=BOOK_ORIGINAL, outright_accept=True
+        )
+
+        # The negotiation concluded accepted at the opening price...
+        assert negotiation_client.accepted == []  # no counter to accept
+        booking_requests = [b for c in clients for b in c.booking_requests]
+        assert [b.quote_id for b in booking_requests] == ["q-1"]
+
+        # ...but the booked line is NOT recorded as a success.
+        assert result["status"] == "failed"
+        assert result["booked"] == 0
+        assert flow.state.booked_lines == []
+        details = result["failed"][0]["details"]
+        assert len(details) == 1
+        entry = details[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["quote_id"] == "q-1"
+        assert entry["deal_id"] == "SLR-DEAL-NEGOTIATED"
+        assert entry["agreed_cpm"] == TARGET
+        assert entry["struck_cpm"] == LIST_PRICE
+        assert LIST_PRICE > CEILING  # it would have booked above the ceiling
+
+    def test_default_requote_mode_against_an_outright_accept_does_not_overpay(self):
+        """Same seller behaviour, default mode: the re-quote at the agreed $25
+        comes back at list ($35, above the ceiling), so nothing is booked."""
+        flow, result, clients, bus, negotiation_client = self._run_flow(outright_accept=True)
+
+        assert result["booked"] == 0
+        assert flow.state.booked_lines == []
+        booking_requests = [b for c in clients for b in c.booking_requests]
+        assert booking_requests == []
+        quote_requests = [q for c in clients for q in c.quote_requests]
+        assert [q.target_cpm for q in quote_requests] == [TARGET, TARGET]
+        concluded = [e for e in bus.events if e.event_type == EventType.NEGOTIATION_CONCLUDED]
+        assert concluded[-1].payload["outcome"] == "requote_above_ceiling"
 
 
 # ---------------------------------------------------------------------------

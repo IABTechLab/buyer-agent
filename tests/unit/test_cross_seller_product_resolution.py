@@ -532,8 +532,8 @@ class TestNegotiationUsesSellerLocalProductId:
         self, mock_deals_client_factory, mock_event_bus
     ):
         """Stage 3.5 must negotiate the QUOTED product, never the original
-        recommendation's foreign ID, and hand back seller B's own quote
-        (re-priced to the agreed CPM) for booking."""
+        recommendation's foreign ID, and (book-original mode) hand back
+        seller B's own quote re-priced to the agreed CPM for booking."""
         negotiation_client = AsyncMock()
         # Seller accepts the buyer's opening offer outright.
         negotiation_client.submit_proposal = AsyncMock(
@@ -552,7 +552,9 @@ class TestNegotiationUsesSellerLocalProductId:
             quote_normalizer=QuoteNormalizer(),
             quote_timeout=5.0,
             negotiation_client=negotiation_client,
-            negotiation_config=NegotiationConfig(enabled=True, band=1.5, max_rounds=3),
+            negotiation_config=NegotiationConfig(
+                enabled=True, band=1.5, max_rounds=3, requote_after_agreement=False
+            ),
         )
 
         client_b = mock_deals_client_factory(SELLER_B_URL)
@@ -823,7 +825,9 @@ class TestSubstituteRequiresApproval:
 
         assert len(result.selection.booked_deals) == 1
 
-    def _negotiating_orchestrator(self, deals_factory, bus, catalogs):
+    def _negotiating_orchestrator(
+        self, deals_factory, bus, catalogs, *, requote_after_agreement: bool = True
+    ):
         negotiation_client = AsyncMock()
         negotiation_client.submit_proposal = AsyncMock(
             return_value={
@@ -841,7 +845,12 @@ class TestSubstituteRequiresApproval:
             quote_timeout=5.0,
             catalog_client_factory=_catalog_factory(catalogs),
             negotiation_client=negotiation_client,
-            negotiation_config=NegotiationConfig(enabled=True, band=1.5, max_rounds=3),
+            negotiation_config=NegotiationConfig(
+                enabled=True,
+                band=1.5,
+                max_rounds=3,
+                requote_after_agreement=requote_after_agreement,
+            ),
         )
         orch._registry.discover_sellers = AsyncMock(
             return_value=[_seller_card(f"seller-{u}", u) for u in catalogs]
@@ -929,6 +938,42 @@ class TestSubstituteRequiresApproval:
         requote = next(r for r in result.quote_results if r.quote and r.quote.quote_id == "q-neg")
         assert requote.requested_product_id == "prod-ros"
         assert [d.deal_id for d in result.selection.booked_deals] == ["DEAL-q-neg"]
+
+    @pytest.mark.asyncio
+    async def test_book_original_mode_keeps_the_product_fields_on_the_repriced_quote(
+        self, mock_deals_client_factory, mock_event_bus
+    ):
+        """#166's fields ride on the book-original path too: the re-priced
+        original quote still names the product the seller was asked for and
+        how it was resolved, so the substitute check sees them."""
+        catalogs = {SELLER_B_URL: [_catalog_product(product_id="prod-ros", name="Standard ROS")]}
+        orch, negotiation_client = self._negotiating_orchestrator(
+            mock_deals_client_factory, mock_event_bus, catalogs, requote_after_agreement=False
+        )
+        client_b = mock_deals_client_factory(SELLER_B_URL)
+        client_b.request_quote.return_value = _quote(
+            quote_id="q-high", seller_id="seller-b", product_id="prod-ros", final_cpm=14.0
+        )
+
+        async def book_at_agreed_price(request):
+            # The seller indexed the accepted proposal: it strikes the price
+            # the buyer opened with (accepted outright).
+            agreed = negotiation_client.submit_proposal.call_args.kwargs["price"]
+            return _deal(request.quote_id, "prod-ros", agreed)
+
+        client_b.book_deal.side_effect = book_at_agreed_price
+        params = _deal_params(product_id="prod-hp", product_name="HP")
+        params.allow_product_substitution = True
+
+        result = await self._orchestrate_with_ceiling(orch, params)
+
+        assert client_b.request_quote.call_count == 1  # no re-quote
+        repriced = next(r for r in result.quote_results if r.quote and r.quote.quote_id == "q-high")
+        assert repriced.requested_product_id == "prod-ros"
+        assert repriced.resolution_outcome is not None
+        assert repriced.resolution_outcome != "exact_id"
+        assert [d.deal_id for d in result.selection.booked_deals] == ["DEAL-q-high"]
+        assert result.selection.failed_bookings == []
 
     def test_a_substitutes_requote_is_held_too(self):
         """Defence in depth: a re-quote from a substituted seller (however it
