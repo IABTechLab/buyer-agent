@@ -22,6 +22,7 @@ import json
 import logging
 import sqlite3
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -105,6 +106,103 @@ class DealsClientError(Exception):
         self.error_code = error_code
         self.detail = detail
         self.unsupported: list[dict[str, Any]] = unsupported or []
+
+
+# Booking failures after which the seller may still have booked: the request
+# was (or may have been) delivered, but no answer came back. A connection
+# that was never established (``connect_error``) is not one of them.
+_OUTCOME_UNKNOWN_ERROR_CODES = {"timeout", "http_error"}
+
+
+class DealBookingOutcomeUnknown(DealsClientError):  # noqa: N818 - an outcome, not only an error
+    """A booking whose result the buyer never saw: the seller may have booked.
+
+    Raised by ``book_deal`` when every attempt timed out, the connection
+    broke after sending, or a gateway answered 502/503/504. The seller
+    dedupes on the idempotency key, so re-posting the SAME request with the
+    SAME ``idempotency_key`` returns the deal if it was booked, or books it
+    now if it wasn't. Re-quoting instead (a new quote and a new key) can
+    book a second deal.
+
+    Attributes:
+        quote_id: The quote whose booking is unconfirmed.
+        idempotency_key: The key the request was sent with.
+        booking_request: The request that was sent.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        error_code: str,
+        quote_id: str,
+        idempotency_key: str,
+        booking_request: Any,
+    ) -> None:
+        super().__init__(message, status_code=status_code, error_code=error_code)
+        self.quote_id = quote_id
+        self.idempotency_key = idempotency_key
+        self.booking_request = booking_request
+
+
+def _outcome_unknown(exc: DealsClientError) -> bool:
+    return exc.error_code in _OUTCOME_UNKNOWN_ERROR_CODES or (
+        exc.status_code in _RETRYABLE_STATUS_CODES
+    )
+
+
+def _is_pending_approval(payload: Any) -> bool:
+    """True when a booking response is a seller approval hold, not a deal.
+
+    Keyed on the body's ``status`` (a deal is never ``pending_approval``);
+    seller-agent sends it with HTTP 202.
+    """
+    return isinstance(payload, dict) and payload.get("status") == "pending_approval"
+
+
+class DealBookingPendingApproval(Exception):  # noqa: N818 - an outcome, not an error
+    """The seller is holding a booking for operator approval (HTTP 202).
+
+    An approval-gated seller answers ``POST /api/v1/deals`` with HTTP 202
+    and ``{"status": "pending_approval", "approval_id": ..., ...}`` instead
+    of a deal. No deal exists yet: once the seller's operator decides,
+    re-submitting the same ``quote_id`` returns the deal (200/201) or a
+    409 rejection.
+
+    This is deliberately NOT a ``DealsClientError`` subclass, so the
+    booking wrappers' ``except DealsClientError`` retry paths let it pass
+    through untouched.
+
+    Attributes:
+        quote_id: The quote whose booking is held.
+        approval_id: The seller's approval request id.
+        message: The seller's human-readable message.
+        body: The full 202 response body.
+        booking_request: The booking request the seller is holding. The
+            seller's approval covers its terms (audience plan included), so
+            a re-submission must send exactly this request.
+        degradation_log: Audience-plan degradation that produced
+            ``booking_request``'s plan, filled in by the orchestrator's
+            booking wrappers (empty when the plan went out as briefed).
+    """
+
+    def __init__(
+        self,
+        *,
+        quote_id: str,
+        approval_id: str,
+        message: str,
+        body: dict[str, Any],
+        booking_request: Any = None,
+    ):
+        super().__init__(message or f"Booking of quote {quote_id} is pending seller approval")
+        self.quote_id = quote_id
+        self.approval_id = approval_id
+        self.message = message
+        self.body = body
+        self.booking_request = booking_request
+        self.degradation_log: list[Any] = []
 
 
 class DealsClient:
@@ -203,7 +301,12 @@ class DealsClient:
         wire_response = WireQuoteResponse.model_validate(response.json())
         return from_wire_quote_response(wire_response)
 
-    async def book_deal(self, booking_request: DealBookingRequest) -> DealResponse:
+    async def book_deal(
+        self,
+        booking_request: DealBookingRequest,
+        *,
+        idempotency_key: str | None = None,
+    ) -> DealResponse:
         """Book a deal from an existing quote.
 
         POST /api/v1/deals
@@ -226,18 +329,28 @@ class DealsClient:
 
         Args:
             booking_request: Deal booking parameters including the quote_id.
+            idempotency_key: Key to send with the booking. Reusing a key
+                with the same body makes the seller replay the deal it
+                booked under that key instead of booking again. Pass the key
+                from a ``DealBookingOutcomeUnknown`` to confirm that booking.
+                A fresh key is minted when omitted.
 
         Returns:
             DealResponse with the seller-issued Deal ID.
 
         Raises:
-            DealsClientError: On HTTP or transport errors.
+            DealBookingPendingApproval: The seller is holding the booking
+                for operator approval (HTTP 202, ``pending_approval``).
+            DealBookingOutcomeUnknown: No answer came back (timeouts,
+                broken connection, 502/503/504); the seller may have booked.
+            DealsClientError: On other HTTP or transport errors.
         """
         # Serialize the outbound booking as the shared DealBookingRequest
         # envelope (money-mutating commit: carries a required idempotency_key,
         # FD-12). The audience-plan header/logging logic below still reads the
         # internal booking_request so the wire-format carriers are unchanged.
-        wire_request = to_wire_deal_booking_request(booking_request)
+        key = idempotency_key or uuid4().hex
+        wire_request = to_wire_deal_booking_request(booking_request, idempotency_key=key)
         body = wire_request.model_dump(mode="json", exclude_none=True)
 
         # Build per-request headers when the booking carries an audience plan.
@@ -262,8 +375,29 @@ class DealsClient:
         kwargs: dict[str, Any] = {"json": body}
         if headers:
             kwargs["headers"] = headers
-        response = await self._request_with_retry("POST", "/api/v1/deals", **kwargs)
-        wire_response = WireDealBookingResponse.model_validate(response.json())
+        try:
+            response = await self._request_with_retry("POST", "/api/v1/deals", **kwargs)
+        except DealsClientError as exc:
+            if not _outcome_unknown(exc):
+                raise
+            raise DealBookingOutcomeUnknown(
+                f"Booking outcome unknown for quote {booking_request.quote_id}: {exc}",
+                status_code=exc.status_code,
+                error_code=exc.error_code,
+                quote_id=booking_request.quote_id,
+                idempotency_key=key,
+                booking_request=booking_request,
+            ) from exc
+        payload = response.json()
+        if _is_pending_approval(payload):
+            raise DealBookingPendingApproval(
+                quote_id=str(payload.get("quote_id") or booking_request.quote_id),
+                approval_id=str(payload.get("approval_id") or ""),
+                message=str(payload.get("message") or ""),
+                body=payload,
+                booking_request=booking_request,
+            )
+        wire_response = WireDealBookingResponse.model_validate(payload)
         result = from_wire_deal_booking_response(wire_response)
 
         # Persist to DealStore if available

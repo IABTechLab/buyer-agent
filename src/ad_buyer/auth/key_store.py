@@ -9,14 +9,22 @@ This is *not* encryption — it is a basic obfuscation layer that
 prevents accidental exposure in casual file reads.  For production
 deployments, back the store with a secrets manager or encrypted
 file system.
+
+The file and its directory are created owner-only (``0600`` / ``0700``) and
+existing files are tightened to ``0600`` on every write, so other local
+users cannot read the keys.
 """
 
 import base64
 import json
 import logging
+import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+_DIR_MODE = 0o700
+_FILE_MODE = 0o600
 
 _DEFAULT_STORE_PATH = Path.home() / ".ad_buyer" / "seller_keys.json"
 
@@ -88,12 +96,22 @@ class ApiKeyStore:
 
     def _save(self) -> None:
         """Persist keys to disk, encoding values as base64."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        parent = self._path.parent
+        created = not parent.exists()
+        parent.mkdir(mode=_DIR_MODE, parents=True, exist_ok=True)
+        if created:
+            # mkdir's mode is masked by the umask; set it explicitly.
+            parent.chmod(_DIR_MODE)
         encoded = {url: base64.b64encode(key.encode()).decode() for url, key in self._keys.items()}
-        self._path.write_text(
-            json.dumps(encoded, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
+        payload = json.dumps(encoded, indent=2, sort_keys=True)
+        # Tighten a file an older version left world-readable before writing
+        # keys into it, and create new files owner-only so the keys are never
+        # readable by other users, not even briefly.
+        if self._path.exists():
+            self._path.chmod(_FILE_MODE)
+        fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _FILE_MODE)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
 
     # ------------------------------------------------------------------
     # Utilities

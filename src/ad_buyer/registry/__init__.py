@@ -11,6 +11,7 @@ from .aamp_client import AampRegistryClient
 from .cache import SellerCache
 from .client import RegistryClient
 from .models import AgentCapability, AgentCard, AgentTrustInfo, TrustLevel
+from .static import StaticSellerRegistry
 
 if TYPE_CHECKING:
     from ..config.settings import Settings
@@ -32,6 +33,27 @@ def create_registry_client(settings: Settings) -> AampRegistryClient | RegistryC
     return RegistryClient(registry_url=settings.iab_server_url)
 
 
+def create_booking_registry(
+    settings: Settings,
+) -> AampRegistryClient | RegistryClient | StaticSellerRegistry:
+    """Discovery client for booking, honouring ``SELLER_ENDPOINTS``.
+
+    Precedence:
+
+    1. ``AAMP_REGISTRY_URL`` -- the real agent registry.
+    2. ``SELLER_ENDPOINTS`` -- a static registry of exactly those sellers,
+       so a deployment that lists its sellers books with them without
+       running a registry (chat already discovers this way, and settings
+       give SELLER_ENDPOINTS precedence over the legacy URL elsewhere).
+    3. The legacy registry at ``IAB_SERVER_URL``.
+    """
+    if not settings.aamp_registry_url:
+        endpoints = settings.get_seller_endpoints()
+        if endpoints:
+            return StaticSellerRegistry(endpoints)
+    return create_registry_client(settings)
+
+
 __all__ = [
     "AampRegistryClient",
     "AgentCapability",
@@ -39,6 +61,8 @@ __all__ = [
     "AgentTrustInfo",
     "RegistryClient",
     "SellerCache",
+    "StaticSellerRegistry",
     "TrustLevel",
+    "create_booking_registry",
     "create_registry_client",
 ]

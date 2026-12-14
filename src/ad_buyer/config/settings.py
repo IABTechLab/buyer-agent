@@ -169,11 +169,11 @@ class Settings(BaseSettings):
     # LLM Settings
     # Supported providers: anthropic (default), openai, gemini, bedrock
     # Set DEFAULT_LLM_MODEL to switch provider, e.g.:
-    #   anthropic/claude-sonnet-4-5-20250929  (requires ANTHROPIC_API_KEY)
+    #   anthropic/claude-sonnet-5-5  (requires ANTHROPIC_API_KEY)
     #   openai/gpt-4o                          (requires OPENAI_API_KEY)
     #   gemini/gemini-2.5-flash                (requires GOOGLE_API_KEY)
     #   bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0 (requires AWS creds)
-    default_llm_model: str = "anthropic/claude-sonnet-4-5-20250929"
+    default_llm_model: str = "anthropic/claude-sonnet-5-5"
     manager_llm_model: str = "anthropic/claude-opus-4-8"
     llm_temperature: float = 0.3
     llm_max_tokens: int = 4096
@@ -241,14 +241,20 @@ class Settings(BaseSettings):
     # --------------------------------------------------------------------------
     # Meta Ads API integration
     # --------------------------------------------------------------------------
-    # System user access token (from Meta Business Manager → System Users)
+    # Graph API path (META_USE_MCP=false): system user access token from
+    # Business Manager → System Users. MCP path (META_USE_MCP=true): a user
+    # access token (not system user) from an app with Advanced Access for
+    # ads_management and the Ads MCP use case enabled.
     meta_access_token: str = ""
-    # Ad account ID (format: act_XXXXXXXXX — assign to system user in Business Manager)
+    # Ad account ID (format: act_XXXXXXXXX)
     meta_ad_account_id: str = ""
     # Facebook Page ID (required for ad creative creation)
     meta_page_id: str = ""
-    # Graph API version (used for reach estimates)
+    # Graph API version (used for reach estimates when MCP is disabled)
     meta_api_version: str = "v21.0"
+    # When true, use Meta's official MCP server (mcp.facebook.com/ads) instead
+    # of direct Graph API calls. Requires Advanced Access + Ads MCP use case.
+    meta_use_mcp: bool = False
 
     model_config = {
         "env_file": _ENV_FILE if _ENV_FILE else None,

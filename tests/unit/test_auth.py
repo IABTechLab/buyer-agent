@@ -4,6 +4,9 @@
 """Tests for client-side API key authentication (outbound to sellers)."""
 
 import ast
+import os
+import stat
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -105,6 +108,39 @@ class TestApiKeyStorePersistence:
         store_path.write_text("not valid json{{{")
         store = ApiKeyStore(store_path=store_path)
         assert store.list_sellers() == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+class TestApiKeyStoreFilePermissions:
+    """Seller API keys on disk must be readable by their owner only."""
+
+    @staticmethod
+    def _mode(path: Path) -> int:
+        return stat.S_IMODE(path.stat().st_mode)
+
+    def test_new_store_file_and_directory_are_owner_only(self, tmp_path: Path):
+        store_path = tmp_path / ".ad_buyer" / "seller_keys.json"
+        old_umask = os.umask(0o022)  # the usual default, which yields 0644/0755
+        try:
+            ApiKeyStore(store_path=store_path).add_key("https://s.example.com", "ask_live_x")
+        finally:
+            os.umask(old_umask)
+        assert self._mode(store_path) == 0o600
+        assert self._mode(store_path.parent) == 0o700
+
+    def test_existing_world_readable_file_is_tightened(self, tmp_path: Path):
+        """A store written by an older version (0644) is fixed on the next write."""
+        store_path = tmp_path / "seller_keys.json"
+        store_path.write_text("{}")
+        store_path.chmod(0o644)
+        ApiKeyStore(store_path=store_path).add_key("https://s.example.com", "ask_live_x")
+        assert self._mode(store_path) == 0o600
+
+    def test_existing_parent_directory_is_left_alone(self, tmp_path: Path):
+        """Only a directory the store creates is made 0700, never one it found."""
+        tmp_path.chmod(0o755)
+        ApiKeyStore(store_path=tmp_path / "keys.json").add_key("https://s.example.com", "k")
+        assert self._mode(tmp_path) == 0o755
 
 
 class TestApiKeyStoreRotation:

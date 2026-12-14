@@ -85,7 +85,7 @@ The buyer agent's SSP connector tools (`list_ssp_connectors`, `import_deals_ssp`
 CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:8080
 
 # LLM model overrides (optional)
-DEFAULT_LLM_MODEL=anthropic/claude-sonnet-4-5-20250929
+DEFAULT_LLM_MODEL=anthropic/claude-sonnet-5-5
 MANAGER_LLM_MODEL=anthropic/claude-opus-4-8
 ```
 

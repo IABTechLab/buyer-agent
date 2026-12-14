@@ -67,7 +67,9 @@ _AD_FORMAT_ALIASES: dict[str, str] = {
     "native": "native",
     "audio": "audio",
     "mobile_app": "mobile_app",
+    "mobile": "mobile_app",
     "linear_tv": "linear_tv",
+    "linear": "linear_tv",
 }
 
 
