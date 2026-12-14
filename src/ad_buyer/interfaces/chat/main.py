@@ -158,6 +158,21 @@ def _format_orchestration_result(result: Any) -> str:
                 "of the budget: the seller's operator must approve before a Deal ID is issued"
             )
 
+    # No answer came back for these: the seller may have booked them.
+    unconfirmed = getattr(selection, "unconfirmed_bookings", None) or []
+    if unconfirmed:
+        lines.append(f"Unconfirmed bookings ({len(unconfirmed)}):")
+        for entry in unconfirmed:
+            reserved = entry.get("reserved_spend") or 0.0
+            lines.append(
+                f"  - quote {entry.get('quote_id')} | seller {entry.get('seller_id')} | "
+                f"reserves ${reserved:,.2f} of the budget: the seller didn't answer, so it "
+                "may have booked this deal; confirm with the seller before booking again"
+            )
+
+    if not selection.booked_deals and (pending or unconfirmed):
+        lines.append(f"Remaining budget: ${selection.remaining_budget:,.2f}")
+
     if selection.failed_bookings:
         lines.append(f"Failed bookings ({len(selection.failed_bookings)}):")
         for failure in selection.failed_bookings:

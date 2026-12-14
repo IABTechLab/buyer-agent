@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import math
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -2133,6 +2134,20 @@ class MultiSellerOrchestrator:
             # directly, so both must be in the campaign currency (buyer-agent#172
             # requests quotes in it). A quote in another currency must be
             # converted, or refused, before this point.
+            if nq.raw_cpm is not None and not (math.isfinite(nq.raw_cpm) and nq.raw_cpm >= 0):
+                # A NaN CPM slips past the budget check (NaN > x is false)
+                # and a negative one costs less than nothing: neither is a
+                # price that can be checked, so refuse the quote.
+                logger.warning("Skipping quote %s: invalid CPM %r", nq.quote_id, nq.raw_cpm)
+                failed_bookings.append(
+                    {
+                        "quote_id": nq.quote_id,
+                        "seller_id": nq.seller_id,
+                        "error": f"invalid CPM {nq.raw_cpm!r}: the cost can't be checked",
+                        "error_code": "invalid_price",
+                    }
+                )
+                continue
             quoted_cost = _deal_cost(nq.raw_cpm, nq.impressions)
             if quoted_cost is None:
                 # No volume (open-volume deal) or no price: only the minimum
@@ -2254,7 +2269,10 @@ class MultiSellerOrchestrator:
                 # No answer came back: the seller may have booked. Keep the
                 # exact request and key so the booking can be confirmed by
                 # replaying it, and don't book another seller in its place.
-                reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                # Reserve its full cost (the commitment checked above), as for
+                # a held booking: if the seller did book it, a later quote in
+                # this call must not spend the same budget.
+                reserved = commitment
                 remaining_budget -= reserved
                 unconfirmed_bookings.append(
                     {

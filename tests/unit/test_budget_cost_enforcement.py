@@ -667,3 +667,126 @@ class TestChatShowsTheReservation:
             SimpleNamespace(selection=selection, discovered_sellers=[], ranked_quotes=[])
         )
         assert "reserves $3,400.00 of the budget" in text
+
+
+# ---------------------------------------------------------------------------
+# A booking with no answer reserves what it may already have cost
+# ---------------------------------------------------------------------------
+
+
+def _lost(quote_id: str):
+    from ad_buyer.clients.deals_client import DealBookingOutcomeUnknown
+    from ad_buyer.models.deals import DealBookingRequest
+
+    return DealBookingOutcomeUnknown(
+        "timeout",
+        status_code=0,
+        error_code="timeout",
+        quote_id=quote_id,
+        idempotency_key=f"key-{quote_id}",
+        booking_request=DealBookingRequest(quote_id=quote_id),
+    )
+
+
+class TestUnconfirmedBookingReservesItsCost:
+    """No answer came back, so the seller may have booked: the booking
+    reserves its full commitment, as a held one does."""
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_quote_blocks_a_second_quote_over_budget(self, orchestrator, clients):
+        # $5,000 budget, max 3 deals; A and B each cost $3,400. A's answer
+        # is lost. Reserving only A's minimum spend ($0) let B book too:
+        # $6,800 if the seller booked A.
+        orchestrator._deals_client_factory(_url("A")).book_deal.side_effect = _lost("A")
+        orchestrator._deals_client_factory(_url("B")).book_deal.return_value = _deal(
+            "B", 6.8, 500_000
+        )
+        quotes = [_quote("A", 6.8, 500_000), _quote("B", 6.8, 500_000)]
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=quotes,
+            budget=5_000.0,
+            count=3,
+            quote_seller_map={q.quote_id: _url(q.quote_id) for q in quotes},
+        )
+
+        assert [u["quote_id"] for u in selection.unconfirmed_bookings] == ["A"]
+        assert selection.unconfirmed_bookings[0]["reserved_spend"] == 3_400.0
+        assert selection.booked_deals == []
+        clients[_url("B")].book_deal.assert_not_called()
+        assert selection.failed_bookings[0]["quote_id"] == "B"
+        assert selection.failed_bookings[0]["error_code"] == "budget_exceeded"
+        assert "remaining budget 1,600.00" in selection.failed_bookings[0]["error"]
+        assert selection.remaining_budget == 1_600.0
+
+    @pytest.mark.asyncio
+    async def test_minimum_spend_is_reserved_when_larger(self, orchestrator, clients):
+        orchestrator._deals_client_factory(_url("A")).book_deal.side_effect = _lost("A")
+        quotes = [_quote("A", 10.0, 10_000, minimum_spend=1_000.0)]  # CPM cost $100
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=quotes, budget=5_000.0, count=3, quote_seller_map={"A": _url("A")}
+        )
+        assert selection.unconfirmed_bookings[0]["reserved_spend"] == 1_000.0
+        assert selection.remaining_budget == 4_000.0
+
+
+class TestChatShowsUnconfirmedBookings:
+    def test_unconfirmed_booking_is_listed_with_its_reservation(self):
+        from types import SimpleNamespace
+
+        from ad_buyer.interfaces.chat.main import _format_orchestration_result
+
+        selection = SimpleNamespace(
+            booked_deals=[],
+            failed_bookings=[],
+            pending_approvals=[],
+            unconfirmed_bookings=[{"quote_id": "A", "seller_id": "s", "reserved_spend": 4_500.0}],
+            total_spend=0.0,
+            remaining_budget=500.0,
+        )
+        text = _format_orchestration_result(
+            SimpleNamespace(selection=selection, discovered_sellers=[], ranked_quotes=[])
+        )
+        assert "Unconfirmed bookings (1):" in text
+        assert "quote A" in text
+        assert "reserves $4,500.00 of the budget" in text
+        assert "Remaining budget: $500.00" in text
+
+
+# ---------------------------------------------------------------------------
+# A CPM that can't be checked is refused; the tolerance is half a cent
+# ---------------------------------------------------------------------------
+
+
+class TestInvalidCpmIsRefused:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cpm", [float("nan"), float("inf"), -6.8])
+    async def test_invalid_cpm_is_not_booked(self, orchestrator, clients, cpm):
+        selection = await _book(orchestrator, clients, [_quote("q1", cpm, 500_000)], budget=50.0)
+
+        assert selection.booked_deals == []
+        clients[_url("q1")].book_deal.assert_not_called()
+        assert selection.failed_bookings[0]["error_code"] == "invalid_price"
+        assert selection.remaining_budget == 50.0
+
+    @pytest.mark.asyncio
+    async def test_zero_cpm_still_books(self, orchestrator, clients):
+        selection = await _book(orchestrator, clients, [_quote("q1", 0.0, 500_000)], budget=50.0)
+        assert len(selection.booked_deals) == 1
+
+
+class TestBudgetTolerance:
+    @pytest.mark.asyncio
+    async def test_a_cent_over_budget_is_refused(self, orchestrator, clients):
+        # $3,400.00 against $3,399.99.
+        selection = await _book(
+            orchestrator, clients, [_quote("q1", 6.8, 500_000)], budget=3_399.99
+        )
+        assert selection.booked_deals == []
+        assert selection.failed_bookings[0]["error_code"] == "budget_exceeded"
+
+    @pytest.mark.asyncio
+    async def test_under_half_a_cent_over_books(self, orchestrator, clients):
+        selection = await _book(
+            orchestrator, clients, [_quote("q1", 6.8, 500_000)], budget=3_399.996
+        )
+        assert len(selection.booked_deals) == 1
