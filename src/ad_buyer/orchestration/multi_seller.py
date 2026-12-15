@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import math
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -118,6 +119,15 @@ _TERMINAL_BOOKING_REJECTIONS = frozenset(
 # is not one: on a re-submit it means an earlier re-submit of this same
 # booking was booked (e.g. it timed out after the seller booked it).
 _TERMINAL_RESUBMIT_REJECTIONS = frozenset({"booking_rejected", "proposal_rejected"})
+# Tolerance for float rounding when comparing a deal's cost to the budget.
+_BUDGET_EPSILON = 0.005
+
+
+def _deal_cost(cpm: float | None, impressions: int | None) -> float | None:
+    """Cost of a deal: CPM x impressions / 1000, or None when either is unknown."""
+    if cpm is None or not impressions:
+        return None
+    return round(cpm * impressions / 1000.0, 2)
 
 
 class _SellerIncompatibleForCampaign(Exception):
@@ -540,8 +550,9 @@ class DealSelection:
             deals yet: pass an entry to
             ``MultiSellerOrchestrator.resubmit_pending_booking`` once the
             seller has decided. Each one counts toward the deal count and
-            reserves its minimum spend, so an approval later can't take the
-            campaign past ``count`` or the budget.
+            reserves what it will cost if approved (CPM x impressions, or
+            the minimum spend if larger), so an approval later can't take
+            the campaign past ``count`` or the budget.
     """
 
     booked_deals: list[DealResponse]
@@ -2102,8 +2113,10 @@ class MultiSellerOrchestrator:
         """Select and book optimal deals from ranked quotes.
 
         Iterates through ranked quotes (best first), skipping any whose
-        minimum_spend exceeds the remaining budget, and books up to
-        ``count`` deals.
+        commitment exceeds the remaining budget, and books up to ``count``
+        deals. The commitment is the larger of the quoted cost (CPM x
+        impressions / 1000) and the minimum spend; a quote without a price
+        or a volume can only be checked on its minimum spend.
 
         When `audience_plan` and a configured `capability_client` are both
         present, the orchestrator runs the §5.7 layer 1+2 pre-flight before
@@ -2150,13 +2163,58 @@ class MultiSellerOrchestrator:
             if len(booked_deals) + len(pending_approvals) + len(unconfirmed_bookings) >= count:
                 break
 
-            # Skip if minimum spend exceeds remaining budget
-            if nq.minimum_spend > 0 and nq.minimum_spend > remaining_budget:
-                logger.info(
-                    "Skipping quote %s: minimum spend %.2f exceeds remaining budget %.2f",
+            # Cost the deal (CPM x impressions / 1000), not just its minimum
+            # spend: the budget is a hard bound on what is committed.
+            # Currency: this compares the seller's CPM with the budget
+            # directly, so both must be in the campaign currency (buyer-agent#172
+            # requests quotes in it). A quote in another currency must be
+            # converted, or refused, before this point.
+            if nq.raw_cpm is not None and not (math.isfinite(nq.raw_cpm) and nq.raw_cpm >= 0):
+                # A NaN CPM slips past the budget check (NaN > x is false)
+                # and a negative one costs less than nothing: neither is a
+                # price that can be checked, so refuse the quote.
+                logger.warning("Skipping quote %s: invalid CPM %r", nq.quote_id, nq.raw_cpm)
+                failed_bookings.append(
+                    {
+                        "quote_id": nq.quote_id,
+                        "seller_id": nq.seller_id,
+                        "error": f"invalid CPM {nq.raw_cpm!r}: the cost can't be checked",
+                        "error_code": "invalid_price",
+                    }
+                )
+                continue
+            quoted_cost = _deal_cost(nq.raw_cpm, nq.impressions)
+            if quoted_cost is None:
+                # No volume (open-volume deal) or no price: only the minimum
+                # spend can be checked, so the budget does not cap this deal.
+                logger.warning(
+                    "Quote %s has no %s; budget checks only its minimum spend %.2f",
                     nq.quote_id,
+                    "CPM" if nq.raw_cpm is None else "impression volume",
                     nq.minimum_spend,
+                )
+            commitment = max(quoted_cost or 0.0, nq.minimum_spend)
+            if commitment > remaining_budget + _BUDGET_EPSILON:
+                logger.info(
+                    "Skipping quote %s: cost %.2f exceeds remaining budget %.2f",
+                    nq.quote_id,
+                    commitment,
                     remaining_budget,
+                )
+                if quoted_cost is not None and quoted_cost >= nq.minimum_spend:
+                    what = f"{nq.impressions:,} impressions at {nq.raw_cpm:,.2f} CPM"
+                else:
+                    what = "minimum spend"
+                failed_bookings.append(
+                    {
+                        "quote_id": nq.quote_id,
+                        "seller_id": nq.seller_id,
+                        "error": (
+                            f"cost {commitment:,.2f} ({what}) exceeds remaining budget "
+                            f"{remaining_budget:,.2f}"
+                        ),
+                        "error_code": "budget_exceeded",
+                    }
                 )
                 continue
 
@@ -2193,10 +2251,30 @@ class MultiSellerOrchestrator:
                 if deg_log:
                     degradation_logs[nq.quote_id] = deg_log
 
-                # Track spend
-                deal_spend = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                # Track spend from the seller's confirmed terms; fall back to
+                # the quote's, then to the minimum spend.
+                booked_cost = _deal_cost(
+                    deal.pricing.final_cpm,
+                    deal.terms.impressions or nq.impressions,
+                )
+                deal_spend = max(
+                    booked_cost if booked_cost is not None else (quoted_cost or 0.0),
+                    nq.minimum_spend if nq.minimum_spend > 0 else 0.0,
+                )
                 total_spend += deal_spend
                 remaining_budget -= deal_spend
+                if deal_spend > commitment + _BUDGET_EPSILON:
+                    # The seller confirmed more than was checked (a higher
+                    # CPM or volume). The deal is booked; say so rather than
+                    # let the remaining budget go negative silently.
+                    logger.warning(
+                        "Deal %s confirmed cost %.2f, above the %.2f checked against the "
+                        "budget; remaining budget is now %.2f",
+                        deal.deal_id,
+                        deal_spend,
+                        commitment,
+                        remaining_budget,
+                    )
 
                 # Emit deal.booked event
                 await self._emit(
@@ -2226,7 +2304,10 @@ class MultiSellerOrchestrator:
                 # No answer came back: the seller may have booked. Keep the
                 # exact request and key so the booking can be confirmed by
                 # replaying it, and don't book another seller in its place.
-                reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                # Reserve its full cost (the commitment checked above), as for
+                # a held booking: if the seller did book it, a later quote in
+                # this call must not spend the same budget.
+                reserved = commitment
                 remaining_budget -= reserved
                 unconfirmed_bookings.append(
                     {
@@ -2252,8 +2333,11 @@ class MultiSellerOrchestrator:
             except DealBookingPendingApproval as pending:
                 # The seller holds the booking for its operator (HTTP 202).
                 # Not a failure and not a deal: keep it so the caller can
-                # re-submit once the seller decides, and reserve its spend.
-                reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                # re-submit once the seller decides. Reserve what it will
+                # cost if approved (the same commitment checked above), so a
+                # later quote in this call can't spend the same budget: a
+                # re-submit books without checking the budget again.
+                reserved = commitment
                 remaining_budget -= reserved
                 held_request = pending.booking_request or DealBookingRequest(
                     quote_id=nq.quote_id, audience_plan=audience_plan
@@ -2468,6 +2552,19 @@ class MultiSellerOrchestrator:
             return outcome
 
         outcome.update(status="booked", deal=deal)
+        reserved = float(pending.get("reserved_spend") or 0.0)
+        booked_cost = _deal_cost(deal.pricing.final_cpm, deal.terms.impressions)
+        if booked_cost is not None and booked_cost > reserved + _BUDGET_EPSILON:
+            # The approved deal costs more than the hold reserved (the seller
+            # confirmed a higher CPM or volume): it is booked, but say so.
+            logger.warning(
+                "Held booking of quote %s was approved as deal %s costing %.2f, above "
+                "the %.2f reserved for it",
+                quote_id,
+                deal.deal_id,
+                booked_cost,
+                reserved,
+            )
         if pending.get("degradation_log"):
             outcome["degradation_log"] = pending["degradation_log"]
         await self._emit(

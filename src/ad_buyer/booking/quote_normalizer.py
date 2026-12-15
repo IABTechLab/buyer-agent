@@ -48,6 +48,13 @@ class SupplyPathInfo:
     tech_fee_cpm: float = 0.0
 
 
+def _quote_impressions(quote: QuoteResponse) -> int | None:
+    """Impression volume from a quote's terms, or None."""
+    terms = getattr(quote, "terms", None)
+    impressions = getattr(terms, "impressions", None) if terms is not None else None
+    return impressions if isinstance(impressions, int) and impressions > 0 else None
+
+
 @dataclass
 class NormalizedQuote:
     """A quote normalized for cross-seller comparison.
@@ -70,6 +77,8 @@ class NormalizedQuote:
             data, if provided.
         pricing_source: Provenance of the pricing value.  One of
             "seller_quoted", "negotiated", or "unavailable".
+        impressions: Impression volume the quote is for (from the
+            quote's terms), used to cost the deal. None when unknown.
     """
 
     seller_id: str
@@ -82,6 +91,7 @@ class NormalizedQuote:
     score: float
     fill_rate_estimate: float | None = None
     pricing_source: str = "seller_quoted"
+    impressions: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +203,7 @@ class QuoteNormalizer:
                 score=0.0,
                 fill_rate_estimate=fill_rate,
                 pricing_source="unavailable",
+                impressions=_quote_impressions(quote),
             )
 
         # Step 1: Deal-type adjustment
@@ -224,6 +235,7 @@ class QuoteNormalizer:
             score=score,
             fill_rate_estimate=fill_rate,
             pricing_source="seller_quoted",
+            impressions=_quote_impressions(quote),
         )
 
     def compare_quotes(
