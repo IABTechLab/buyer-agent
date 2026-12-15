@@ -32,6 +32,7 @@ from ..crews.portfolio_crew import create_portfolio_crew
 from ..events.helpers import emit_event_sync
 from ..events.models import EventType
 from ..models.audience_plan import AudiencePlan
+from ..models.currency import DEFAULT_CURRENCY, normalize_currency_code, usd_named_limits_error
 from ..models.flow_state import (
     BookedLine,
     BookingState,
@@ -340,6 +341,7 @@ class DealBookingFlow(Flow[BookingState]):
                     "quote_id": getattr(booked_line, "quote_id", None),
                     "seller_id": getattr(booked_line, "seller_id", None),
                     "final_cpm": getattr(booked_line, "cpm", None),
+                    "currency": getattr(booked_line, "currency", None),
                     "rationale": getattr(booked_line, "rationale", None),
                 }
             )
@@ -416,6 +418,18 @@ class DealBookingFlow(Flow[BookingState]):
             self.state.errors.append(
                 f"Invalid deal_types {', '.join(invalid_deal_types)}: expected PG, PD or PA"
             )
+            self.state.execution_status = ExecutionStatus.VALIDATION_FAILED
+            return {"status": "failed", "errors": self.state.errors}
+
+        # Validate the currency and that the price limits are in it
+        try:
+            currency = self._campaign_currency()
+        except ValueError as exc:
+            currency_error: str | None = str(exc)
+        else:
+            currency_error = usd_named_limits_error(brief.get("kpis"), currency)
+        if currency_error:
+            self.state.errors.append(currency_error)
             self.state.execution_status = ExecutionStatus.VALIDATION_FAILED
             return {"status": "failed", "errors": self.state.errors}
 
@@ -884,8 +898,10 @@ class DealBookingFlow(Flow[BookingState]):
         RFQ opens at the target, and quotes landing above the ceiling but
         within the band are negotiated down toward it.
 
-        Reads the CampaignBrief/real-driver shape (``kpis.max_cpm_usd`` /
-        ``kpis.target_cpm_usd``) first, falling back to the legacy
+        Reads the CampaignBrief/real-driver shape (``kpis.max_cpm`` /
+        ``kpis.target_cpm``, in the brief's ``currency``) first, then the
+        USD-named ``kpis.max_cpm_usd`` / ``kpis.target_cpm_usd`` (only for
+        a USD brief: they are dollar amounts), falling back to the legacy
         top-level ``max_cpm`` / ``target_cpm`` keys (same idiom as the
         ceiling lookup). A value that is absent or non-positive
         yields None, meaning "not configured".
@@ -893,6 +909,7 @@ class DealBookingFlow(Flow[BookingState]):
         brief = self.state.campaign_brief or {}
         kpis = brief.get("kpis")
         kpis = kpis if isinstance(kpis, dict) else {}
+        usd = self._campaign_currency() == DEFAULT_CURRENCY
 
         def _first_positive(*candidates: Any) -> float | None:
             for raw in candidates:
@@ -900,9 +917,20 @@ class DealBookingFlow(Flow[BookingState]):
                     return float(raw)
             return None
 
-        ceiling = _first_positive(kpis.get("max_cpm_usd"), brief.get("max_cpm"))
-        target = _first_positive(kpis.get("target_cpm_usd"), brief.get("target_cpm"))
+        ceiling = _first_positive(
+            kpis.get("max_cpm"), kpis.get("max_cpm_usd") if usd else None, brief.get("max_cpm")
+        )
+        target = _first_positive(
+            kpis.get("target_cpm"),
+            kpis.get("target_cpm_usd") if usd else None,
+            brief.get("target_cpm"),
+        )
         return ceiling, target
+
+    def _campaign_currency(self) -> str:
+        """ISO 4217 currency the brief's budget and prices are in (USD when unset)."""
+        brief = self.state.campaign_brief or {}
+        return normalize_currency_code(brief.get("currency") or DEFAULT_CURRENCY)
 
     def _recommendation_bounds(self, channel: str) -> RecommendationBounds:
         """Build the deterministic clamp bounds for a channel's LLM output.
@@ -1091,6 +1119,7 @@ class DealBookingFlow(Flow[BookingState]):
                         impressions=rec.impressions or None,
                         flight_start=brief.get("start_date") or None,
                         flight_end=brief.get("end_date") or None,
+                        currency=self._campaign_currency(),
                     )
                     # Stash the store deal_id on the recommendation for
                     # later use when booking
@@ -1175,6 +1204,7 @@ class DealBookingFlow(Flow[BookingState]):
             booked_at=datetime.now(UTC),
             seller_id=seller_id,
             rationale=rationale,
+            currency=deal.pricing.currency,
         )
         self.state.booked_lines.append(booked)
 
@@ -1212,6 +1242,7 @@ class DealBookingFlow(Flow[BookingState]):
                 "impressions": impressions,
                 "cost": cost,
                 "final_cpm": final_cpm,
+                "currency": deal.pricing.currency,
                 "rationale": rationale,
             },
         )
@@ -1696,6 +1727,7 @@ class DealBookingFlow(Flow[BookingState]):
         # first preferred type its product is actually sold as, and skips
         # a seller whose product sells none of them.
         brief_deal_types, _ = _brief_deal_type_preference(brief or {})
+        currency = self._campaign_currency()
 
         results: list[tuple[ProductRecommendation, OrchestrationResult | None, str | None]] = []
         for rec in approved:
@@ -1733,6 +1765,7 @@ class DealBookingFlow(Flow[BookingState]):
                 product_name=rec.product_name,
                 channel=media_type,
                 preferred_deal_types=brief_deal_types,
+                currency=currency,
             )
 
             try:

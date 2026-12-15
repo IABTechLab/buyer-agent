@@ -175,7 +175,9 @@ def _to_wire_buyer_identity(bi: BuyerIdentityPayload | None) -> WireBuyerIdentit
     )
 
 
-def _to_wire_linear_tv_params(ltv: LinearTVParams | None) -> WireLinearTVParams | None:
+def _to_wire_linear_tv_params(
+    ltv: LinearTVParams | None, currency: str = "USD"
+) -> WireLinearTVParams | None:
     if ltv is None:
         return None
     return WireLinearTVParams(
@@ -185,7 +187,7 @@ def _to_wire_linear_tv_params(ltv: LinearTVParams | None) -> WireLinearTVParams 
         networks=ltv.networks,
         dmas=ltv.dmas,
         spot_length=ltv.spot_length,
-        target_cpp=_money_from_float(ltv.target_cpp),
+        target_cpp=_money_from_float(ltv.target_cpp, currency),
         measurement_currency=ltv.measurement_currency,
         rotation=ltv.rotation,
     )
@@ -289,7 +291,9 @@ def to_wire_quote_request(
     """Build the shared ``QuoteRequest`` envelope from the buyer's model."""
     media_type = MediaType(req.media_type)
     wire_linear_tv = (
-        _to_wire_linear_tv_params(req.linear_tv) if media_type is MediaType.LINEAR_TV else None
+        _to_wire_linear_tv_params(req.linear_tv, req.currency)
+        if media_type is MediaType.LINEAR_TV
+        else None
     )
     return WireQuoteRequest(
         idempotency_key=idempotency_key or uuid4().hex,
@@ -298,7 +302,7 @@ def to_wire_quote_request(
         impressions=req.impressions,
         flight_start=_to_date(req.flight_start),
         flight_end=_to_date(req.flight_end),
-        target_cpm=_money_from_float(req.target_cpm),
+        target_cpm=_money_from_float(req.target_cpm, req.currency),
         buyer_identity=_to_wire_buyer_identity(req.buyer_identity),
         agent_url=req.agent_url,
         media_type=media_type,
@@ -470,6 +474,7 @@ def to_wire_negotiation_message(
     round_number: int | None = None,
     rationale: str = "",
     idempotency_key: str | None = None,
+    currency: str = "USD",
 ) -> WireNegotiationMessage:
     """Build the shared ``NegotiationMessage`` the seller validates.
 
@@ -494,7 +499,7 @@ def to_wire_negotiation_message(
         negotiation_id=negotiation_id,
         quote_id=quote_id,
         round_number=round_number,
-        buyer_price=_money_from_float(buyer_price),
+        buyer_price=_money_from_float(buyer_price, currency),
         rationale=rationale,
     )
 
@@ -514,6 +519,7 @@ def normalize_negotiation_round_response(data: dict) -> dict:
             "round_number": rr.round.round_number,
             "seller_price": _float_from_money(rr.round.seller_price),
             "buyer_price": _float_from_money(rr.round.buyer_price),
+            "currency": rr.round.seller_price.currency if rr.round.seller_price else None,
             "action": rr.round.action.value,
             "rationale": rr.round.rationale,
             "status": rr.status.value,

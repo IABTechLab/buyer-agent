@@ -51,13 +51,20 @@ Start a new booking workflow. The flow runs in the background; poll `GET /bookin
 |-------|------|----------|-------------|
 | `name` | `string` (1-100 chars) | yes | Campaign name |
 | `objectives` | `list[string]` (min 1) | yes | Campaign objectives (e.g. `brand_awareness`, `reach`, `conversions`) |
-| `budget` | `float` (> 0) | yes | Total campaign budget |
+| `budget` | `float` (> 0) | yes | Total campaign budget, in `currency` |
 | `start_date` | `string` (YYYY-MM-DD) | yes | Campaign start date |
 | `end_date` | `string` (YYYY-MM-DD) | yes | Campaign end date |
 | `target_audience` | `object` | yes | Audience targeting specification |
-| `kpis` | `object` | no | Key performance indicators |
+| `kpis` | `object` | no | Key performance indicators. `kpis.max_cpm` (most the buyer will pay) and `kpis.target_cpm` (opening offer) are in `currency` |
 | `channels` | `list[string]` | no | Preferred channels (e.g. `branding`, `ctv`, `mobile_app`, `performance`) |
 | `deal_types` | `list[string]` | no | Preferred deal types, most preferred first: `PG`, `PD` or `PA` (e.g. `["PG"]` to buy display as programmatic guaranteed). Case-insensitive; a single string is accepted. Each seller is quoted the first of these its product is sold as (the catalog's `deal_types`); a seller whose product sells none of them is skipped with `deal_type_not_supported`, and that reason is reported on the line if nothing books. Omit to use the per-channel defaults |
+| `currency` | `string` (ISO 4217) | no | Currency of the budget and CPM limits. Default `USD` |
+
+#### Currency
+
+Every price the buyer sends to a seller (quote target, negotiation offer) is labelled with the brief's `currency`. A seller that quotes or counters in a different currency is skipped with `currency_mismatch`; prices in different currencies are never compared and there is no exchange-rate conversion.
+
+`kpis.max_cpm_usd` and `kpis.target_cpm_usd` are still read for a USD brief. On a brief in any other currency they are rejected with 422, because they are dollar amounts; use `kpis.max_cpm` and `kpis.target_cpm`.
 
 ### Response --- `BookingResponse`
 
