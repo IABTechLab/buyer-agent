@@ -19,10 +19,11 @@ seller orchestrator:
   booking (highest impressions wins) to avoid double-booking.
 """
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
+from ad_buyer.clients.meta_ads_client import MetaAdsClient
 from ad_buyer.flows.deal_booking_flow import DealBookingFlow, _pick_optimization_goal
 from ad_buyer.models.deals import DealResponse, PricingInfo, ProductInfo, TermsInfo
 from ad_buyer.models.flow_state import ExecutionStatus, ProductRecommendation
@@ -313,10 +314,65 @@ class TestBookViaMetaApi:
         client_cls.assert_called_once()
         client.create_campaign.assert_called_once()
         client.create_adset.assert_called_once()
-        # Budget must be forwarded in integer cents
-        _, kwargs = client.create_campaign.call_args
-        assert isinstance(kwargs["daily_budget_cents"], int)
-        assert kwargs["daily_budget_cents"] >= 100
+
+    @staticmethod
+    def _daily_budget_cents(rec, *, use_mcp=False, **brief):
+        """The daily budget a booking sends to Meta, with the real client signatures."""
+        flow = _flow_with_approved([rec])
+        flow.state.campaign_brief.update(brief)
+        client = create_autospec(MetaAdsClient, instance=True)
+        client.create_campaign.return_value = {"id": "camp_9"}
+        client.create_adset.return_value = {"id": "adset_9"}
+        mcp = AsyncMock(return_value=("c", "a", "meta"))
+        with (
+            patch("ad_buyer.config.settings.settings") as mock_settings,
+            patch("ad_buyer.clients.meta_ads_client.MetaAdsClient", return_value=client),
+            patch.object(flow, "_book_via_meta_mcp", new=mcp),
+        ):
+            mock_settings.meta_use_mcp = use_mcp
+            flow._book_via_meta_api(rec)
+        if use_mcp:
+            return mcp.call_args.args[2]
+        return client.create_adset.call_args.kwargs["daily_budget_cents"]
+
+    @pytest.mark.parametrize("use_mcp", [False, True])
+    def test_daily_budget_spreads_the_cost_over_the_flight(self, use_mcp):
+        """$12,000 over 30 days is $400 a day, whatever the CPM is (issue #185)."""
+        rec = _make_recommendation("meta:feed", "social", impressions=1_000_000, cpm=12.0)
+
+        assert self._daily_budget_cents(rec, use_mcp=use_mcp) == 40_000
+
+    @pytest.mark.parametrize(
+        ("dates", "days"),
+        [
+            ({"start_date": "2026-04-01", "end_date": "2026-04-10"}, 10),
+            ({"start_date": "2026-04-01", "end_date": "2026-04-01"}, 1),
+            ({"start_date": "2026-04-01", "end_date": "2026-06-29"}, 90),
+            ({"start_date": "", "end_date": None}, 30),
+            ({"start_date": "2026-04-10", "end_date": "2026-04-01"}, 30),
+        ],
+    )
+    def test_daily_budget_uses_the_briefs_flight(self, dates, days):
+        rec = _make_recommendation("meta:feed", "social", impressions=1_000_000, cpm=9.0)
+
+        assert self._daily_budget_cents(rec, **dates) == 900_000 // days
+
+    def test_daily_budget_is_at_least_one_dollar(self):
+        rec = _make_recommendation("meta:feed", "social", impressions=100, cpm=10.0)
+
+        assert self._daily_budget_cents(rec) == 100
+
+    def test_client_sends_the_daily_budget_to_meta(self):
+        api = MagicMock()
+        client = MetaAdsClient("tok", "act_1", "page_1")
+        with (
+            patch.object(client, "_api", return_value=api),
+            patch.object(client, "_wrap", side_effect=lambda fn, **kw: fn(**kw)),
+        ):
+            client.create_adset("camp_9", "Ad Set", "REACH", "IMPRESSIONS", 40_000, ["US"])
+
+        assert api.create_ad_set.call_args.kwargs["daily_budget"] == 40_000
+        assert api.create_ad_set.call_args.kwargs["status"] == "PAUSED"
 
     def test_meta_use_mcp_routes_to_mcp_booking(self):
         """settings.meta_use_mcp=True must bypass the legacy client entirely."""
