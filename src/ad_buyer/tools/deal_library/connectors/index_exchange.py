@@ -214,8 +214,8 @@ class IndexExchangeConnector(SSPConnector):
                 a recognized filter value.
             SSPAuthError: HTTP 401 or 403 from Index API.
             SSPRateLimitError: HTTP 429 from Index API.
-            SSPConnectionError: Any other HTTP error, a non-JSON body, or a
-                network error.
+            SSPConnectionError: Any other HTTP error, a non-JSON body, a
+                non-object JSON body, or a network error.
         """
         unknown_filters = sorted(set(kwargs) - _VALID_FETCH_FILTERS)
         if unknown_filters:
@@ -523,8 +523,8 @@ class IndexExchangeConnector(SSPConnector):
         Raises:
             SSPAuthError: HTTP 401 or 403.
             SSPRateLimitError: HTTP 429.
-            SSPConnectionError: Any other HTTP error, a non-JSON body, or a
-                network error.
+            SSPConnectionError: Any other HTTP error, a non-JSON body, a
+                non-object JSON body, or a network error.
         """
         url = f"{self._base_url}{_DEALS_ENDPOINT}"
         params = self._build_params(
@@ -579,6 +579,10 @@ class IndexExchangeConnector(SSPConnector):
             data: dict[str, Any] = response.json()
         except ValueError as exc:
             raise SSPConnectionError(f"Index Exchange API returned a non-JSON body: {exc}") from exc
+        if not isinstance(data, dict):
+            raise SSPConnectionError(
+                f"Index Exchange API returned a non-object JSON body: {type(data).__name__}"
+            )
         total_count = data.get("totalCount")
         if total_count is None:
             logger.warning("Index Exchange response had no totalCount; paging until a short page")

@@ -905,6 +905,34 @@ class TestFetchDealsErrorHandling:
         with pytest.raises(SSPConnectionError):
             connector.fetch_deals()
 
+    @pytest.mark.parametrize("payload", [[], "not an object", None, 42])
+    def test_non_object_json_body_raises_ssp_connection_error(self, payload):
+        """A 200 with a JSON body that is not an object raises SSPConnectionError."""
+        transport = _MockTransport(
+            httpx.Response(
+                200,
+                content=json.dumps(payload).encode(),
+                headers={"content-type": "application/json"},
+            )
+        )
+        connector = _connector_with_transport(transport)
+        with pytest.raises(SSPConnectionError):
+            connector.fetch_deals()
+
+    @pytest.mark.parametrize("payload", [[], "not an object", None, 42])
+    def test_non_object_json_body_raises_ssp_connection_error(self, payload):
+        """A 200 with a JSON body that is not an object raises SSPConnectionError."""
+        transport = _MockTransport(
+            httpx.Response(
+                200,
+                content=json.dumps(payload).encode(),
+                headers={"content-type": "application/json"},
+            )
+        )
+        connector = _connector_with_transport(transport)
+        with pytest.raises(SSPConnectionError):
+            connector.fetch_deals()
+
     def test_network_error_raises_ssp_connection_error(self):
         """Network-level errors are wrapped in SSPConnectionError."""
 
@@ -963,6 +991,32 @@ class TestTestConnection:
         transport = _MockTransport(
             httpx.Response(
                 200, content=b"<html>gateway</html>", headers={"content-type": "text/html"}
+            )
+        )
+        connector = _connector_with_transport(transport)
+        assert connector.test_connection() is False
+
+    @pytest.mark.parametrize("payload", [[], None])
+    def test_connection_non_object_json_body_returns_false(self, payload):
+        """test_connection() returns False (not raises) on a non-object JSON body."""
+        transport = _MockTransport(
+            httpx.Response(
+                200,
+                content=json.dumps(payload).encode(),
+                headers={"content-type": "application/json"},
+            )
+        )
+        connector = _connector_with_transport(transport)
+        assert connector.test_connection() is False
+
+    @pytest.mark.parametrize("payload", [[], None])
+    def test_connection_non_object_json_body_returns_false(self, payload):
+        """test_connection() returns False (not raises) on a non-object JSON body."""
+        transport = _MockTransport(
+            httpx.Response(
+                200,
+                content=json.dumps(payload).encode(),
+                headers={"content-type": "application/json"},
             )
         )
         connector = _connector_with_transport(transport)
