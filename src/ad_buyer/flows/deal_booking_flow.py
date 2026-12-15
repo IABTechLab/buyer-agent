@@ -1274,10 +1274,9 @@ class DealBookingFlow(Flow[BookingState]):
             }
         )
         if store_deal_id:
-            # Not "failed": the seller may have booked it, and failed is
-            # terminal, so the retry that confirms the deal couldn't record
-            # it as booked. "booking" (outcome unknown) moves on to booked
-            # or failed once the retry knows.
+            # Not "failed": the seller may have booked it. "booking"
+            # (outcome unknown) moves on to booked or failed once the retry
+            # knows.
             self._persist_deal_status(store_deal_id, "booking")
 
     def _confirm_unconfirmed(
