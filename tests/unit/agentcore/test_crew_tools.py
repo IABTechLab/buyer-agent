@@ -69,9 +69,11 @@ class TestRunCampaignPlan:
         assert result["total_budget"] == 200000
 
     def test_fallback_without_brief(self):
-        """Without a brief, should use defaults and still run."""
+        """Without a brief or a budget, refuse instead of inventing $100k."""
         result = run_campaign_plan("Plan a campaign")
-        assert result["total_budget"] == 100000
+        assert result["total_budget"] is None
+        assert result["status"] == "validation_failed"
+        assert "budget" in result["errors"][0].lower()
         assert result["approval_required"] is True
 
     def test_approval_required_always_true(self):
