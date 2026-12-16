@@ -392,6 +392,33 @@ class TestEntityStatus:
         assert mock_tool.call_args.args[1]["entity_id"] == "ad_1"
 
 
+class TestEntityStatusResult:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("call", "tool"),
+        [
+            (lambda c: c.activate("c1"), "ads_activate_entity"),
+            (lambda c: c.pause("c1"), "ads_update_entity"),
+            (lambda c: c.delete("c1"), "ads_update_entity"),
+            (lambda c: c.update_ad("a1", "PAUSED"), "ads_update_entity"),
+        ],
+        ids=["activate", "pause", "delete", "update_ad"],
+    )
+    async def test_success_false_raises(self, call, tool):
+        client = _client()
+        refused = {"success": False, "error": "denied"}
+        with patch.object(client, "_call_tool", new=AsyncMock(return_value=refused)):
+            with pytest.raises(MetaAPIError, match=f"{tool}: .*denied"):
+                await call(client)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("result", [{"success": True}, {}, {"status": "PAUSED"}, "ok"])
+    async def test_other_results_are_returned(self, result):
+        client = _client()
+        with patch.object(client, "_call_tool", new=AsyncMock(return_value=result)):
+            assert await client.pause("c1") == result
+
+
 class TestAdSet:
     @pytest.mark.asyncio
     async def test_create_adset_builds_expected_targeting(self):
@@ -538,12 +565,15 @@ class TestCreatePaused:
         assert mock_tool.await_count == 3
 
     @pytest.mark.asyncio
-    async def test_failed_delete_is_reported(self, entity_type, caplog):
+    @pytest.mark.parametrize(
+        "delete",
+        [MetaAPIError("delete"), {"success": False, "error": "denied"}],
+        ids=["tool-error", "success-false"],
+    )
+    async def test_failed_delete_is_reported(self, entity_type, delete, caplog):
         create, _, id_key = CREATE[entity_type]
         client = _client()
-        mock_tool = AsyncMock(
-            side_effect=[{id_key: "E1"}, MetaAPIError("pause"), MetaAPIError("delete")]
-        )
+        mock_tool = AsyncMock(side_effect=[{id_key: "E1"}, {"success": False}, delete])
         with patch.object(client, "_call_tool", new=mock_tool):
             with pytest.raises(MetaAPIError, match="could not delete it"):
                 await create(client)

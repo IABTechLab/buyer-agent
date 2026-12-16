@@ -233,7 +233,8 @@ class MetaAdsMCPClient:
         ``status: PAUSED`` is sent when the tool's schema takes a status. The
         entity is paused right after create when it wasn't sent, or when the
         response reports another status. If that pause fails, the entity is
-        deleted and ``MetaAPIError`` is raised, so nothing is left running.
+        deleted and ``MetaAPIError`` is raised; the message says whether the
+        delete worked, and a failed delete is logged.
         """
         sent_status = self._accepts(tool_name, "status")
         if sent_status:
@@ -246,9 +247,7 @@ class MetaAdsMCPClient:
         if not entity_id or status == "PAUSED" or (sent_status and status is None):
             return created
         try:
-            result = await self._update_entity_status(entity_id, entity_type, "PAUSED")
-            if isinstance(result, dict) and result.get("success") is False:
-                raise MetaAPIError(f"ads_update_entity: {result}")
+            await self._update_entity_status(entity_id, entity_type, "PAUSED")
         except Exception as exc:
             try:
                 await self._update_entity_status(entity_id, entity_type, "DELETED")
@@ -265,25 +264,24 @@ class MetaAdsMCPClient:
     async def _update_entity_status(
         self, entity_id: str, entity_type: str, status: str
     ) -> dict[str, Any]:
-        """Update a campaign/ad_set/ad's status: ACTIVE | PAUSED | DELETED."""
+        """Update a campaign/ad_set/ad's status: ACTIVE | PAUSED | DELETED.
+
+        Raises ``MetaAPIError`` when Meta answers ``success: false``.
+        """
+        arguments: dict[str, Any] = {
+            "ad_account_id": self._ad_account_id,
+            "entity_id": entity_id,
+            "entity_type": entity_type,
+        }
         if status == "ACTIVE":
-            return await self._call_tool(
-                "ads_activate_entity",
-                {
-                    "ad_account_id": self._ad_account_id,
-                    "entity_id": entity_id,
-                    "entity_type": entity_type,
-                },
-            )
-        return await self._call_tool(
-            "ads_update_entity",
-            {
-                "ad_account_id": self._ad_account_id,
-                "entity_id": entity_id,
-                "entity_type": entity_type,
-                "fields": json.dumps({"status": status}),
-            },
-        )
+            tool_name = "ads_activate_entity"
+        else:
+            tool_name = "ads_update_entity"
+            arguments["fields"] = json.dumps({"status": status})
+        result = await self._call_tool(tool_name, arguments)
+        if isinstance(result, dict) and result.get("success") is False:
+            raise MetaAPIError(f"{tool_name}: {result}")
+        return result
 
     async def update_campaign(self, campaign_id: str, status: str) -> dict[str, Any]:
         """Update campaign status: ACTIVE | PAUSED | DELETED."""

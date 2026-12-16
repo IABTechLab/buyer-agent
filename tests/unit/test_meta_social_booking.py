@@ -678,6 +678,39 @@ class TestMetaMcpBookingOverTransport:
         assert ("ads_update_entity", "ad_set", deleted) in calls
         assert ("ads_update_entity", "campaign", deleted) in calls
 
+    def test_refused_pause_and_delete_are_not_reported_as_deleted(self, caplog):
+        def responder(tool, arguments):
+            if tool == "ads_create_campaign":
+                return {"campaign_id": "C1", "status": "ACTIVE"}, False
+            if tool == "ads_update_entity":
+                return {"success": False, "error": "denied"}, False
+            return {"ad_set_id": "S1"}, False
+
+        flow = _flow_with_approved([_make_recommendation("soc-1", "social")])
+        with self._settings(), _meta_mcp_transport(responder):
+            flow._execute_bookings()
+
+        assert flow.state.booked_lines == []
+        [error] = [e for e in flow.state.errors if "C1" in e]
+        assert "could not pause it" in error
+        assert error.endswith("; could not delete it")
+        assert "Could not delete unpaused Meta campaign C1" in caplog.text
+
+    def test_refused_cleanup_delete_is_logged(self, caplog):
+        def responder(tool, arguments):
+            if tool == "ads_create_campaign":
+                return {"campaign_id": "C1", "status": "PAUSED"}, False
+            if tool == "ads_create_ad_set":
+                return "Invalid targeting", True
+            return {"success": False, "error": "denied"}, False
+
+        flow = _flow_with_approved([_make_recommendation("soc-1", "social")])
+        with self._settings(), _meta_mcp_transport(responder):
+            flow._execute_bookings()
+
+        assert flow.state.booked_lines == []
+        assert "Could not delete orphaned Meta campaign C1" in caplog.text
+
     def test_meta_tool_error_surfaces_meta_message_in_booking_failure(self):
         flow = _flow_with_approved([_make_recommendation("soc-1", "social")])
         with (
