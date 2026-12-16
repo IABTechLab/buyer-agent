@@ -39,6 +39,7 @@ base $15 vs a $12 ceiling with floor $10 -- bookable, but the buyer
 walked. These tests use those numbers.
 """
 
+import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1343,6 +1344,267 @@ class TestBookedPriceGuard:
 
         assert len(selection.booked_deals) == 1
         assert selection.failed_bookings == []
+
+    # -- Budget reservation for a mispriced deal (round 3, after #163) ------
+    #
+    # The deal exists at the struck price, so that is what the budget has
+    # committed: struck CPM x impressions / 1000 (500k impressions here), not
+    # the agreed price's commitment and not the minimum spend. Siraj's live
+    # run on the merged tree: a $3,400 deal struck at $6.80 reserved $0, and
+    # a second seller then booked $3,000 against the same $4,000 budget.
+
+    @pytest.mark.asyncio
+    async def test_mismatch_reserves_the_struck_cost_not_the_agreed(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=15.0)
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=100_000.0,
+            count=1,
+            quote_seller_map={"q-high": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        entry = selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        # 15.00 x 500,000 / 1000 = 7,500 (struck), not 5,750 (agreed), not 0.
+        assert entry["reserved_spend"] == 7_500.0
+        assert entry["over_budget"] is False
+        assert selection.remaining_budget == pytest.approx(100_000.0 - 7_500.0)
+        # Not a clean booking, so not spend either.
+        assert selection.total_spend == 0.0
+        assert selection.booked_deals == []
+
+    @pytest.mark.asyncio
+    async def test_mismatch_over_remaining_budget_is_flagged_and_still_recorded(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+        caplog,
+    ):
+        """The agreed commitment ($5,750) cleared a $6,000 budget; the seller
+        struck $15, so the deal costs $7,500. It exists: record it, reserve
+        it, flag the overrun and say so at WARNING."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(
+            deal_id="deal-over", quote_id="q-high", final_cpm=15.0
+        )
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        with caplog.at_level(logging.WARNING, logger="ad_buyer.orchestration.multi_seller"):
+            selection = await orch.select_and_book(
+                ranked_quotes=ranked,
+                budget=6_000.0,
+                count=1,
+                quote_seller_map={"q-high": SELLER_URL},
+                agreed_cpms={"q-high": 11.5},
+                max_cpm=CEILING,
+            )
+
+        assert client.book_deal.await_count == 1
+        assert len(selection.failed_bookings) == 1
+        entry = selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["deal_id"] == "deal-over"
+        assert entry["reserved_spend"] == 7_500.0
+        assert entry["over_budget"] is True
+        assert selection.remaining_budget == pytest.approx(6_000.0 - 7_500.0)
+        over_budget_warnings = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.WARNING and "over budget" in r.getMessage()
+        ]
+        assert len(over_budget_warnings) == 1
+        assert "deal-over" in over_budget_warnings[0].getMessage()
+        assert "7500.00" in over_budget_warnings[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_second_quote_in_the_same_call_sees_the_reduced_budget(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Siraj's $6,400-against-$4,000 run, in miniature: a $10,000 budget,
+        two slots, a mispriced $7,500 deal first. The $5,900 second quote
+        must be refused on the $2,500 that is left, not booked."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=15.0)
+        normalizer = QuoteNormalizer()
+        ranked = [
+            normalizer.normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD"),
+            normalizer.normalize_quote(_quote(quote_id="q-other", final_cpm=11.8), "PD"),
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=10_000.0,
+            count=2,
+            quote_seller_map={"q-high": SELLER_URL, "q-other": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        assert selection.booked_deals == []
+        assert [e["error_code"] for e in selection.failed_bookings] == [
+            "booked_price_mismatch",
+            "budget_exceeded",
+        ]
+        assert selection.failed_bookings[1]["quote_id"] == "q-other"
+        assert "5,900.00" in selection.failed_bookings[1]["error"]
+        assert "2,500.00" in selection.failed_bookings[1]["error"]
+        # Only the mispriced deal reached the seller.
+        assert client.book_deal.await_count == 1
+        assert selection.remaining_budget == pytest.approx(2_500.0)
+
+    @pytest.mark.asyncio
+    async def test_mismatch_is_reserved_once_not_agreed_plus_struck(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """The agreed commitment is checked before booking but never deducted,
+        so the struck cost is the quote's only reservation: the budget drops
+        by exactly ``reserved_spend``, not by agreed + struck."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=15.0)
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        budget = 20_000.0
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=budget,
+            count=1,
+            quote_seller_map={"q-high": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        entry = selection.failed_bookings[0]
+        assert budget - selection.remaining_budget == pytest.approx(entry["reserved_spend"])
+        assert entry["reserved_spend"] == 7_500.0
+        assert selection.remaining_budget != pytest.approx(budget - 5_750.0 - 7_500.0)
+
+    @pytest.mark.asyncio
+    async def test_unpriced_mismatch_reserves_the_commitment_that_was_checked(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """An unpriced deal can't be costed at a struck price; reserve the
+        agreed commitment ($5,750) rather than nothing."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=None)
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=100_000.0,
+            count=1,
+            quote_seller_map={"q-high": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        entry = selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["struck_cpm"] is None
+        assert entry["reserved_spend"] == 5_750.0
+        assert entry["over_budget"] is False
+        assert selection.remaining_budget == pytest.approx(100_000.0 - 5_750.0)
+
+    @pytest.mark.asyncio
+    async def test_struck_below_the_agreed_price_is_flagged_and_reserves_the_struck_cost(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Both directions are a mismatch (Siraj's surviving ``!=`` -> ``>``
+        mutant): a deal struck at $11.00 against $11.50 agreed is flagged,
+        and reserves its own $5,500, not the agreed $5,750."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=11.0)
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=100_000.0,
+            count=1,
+            quote_seller_map={"q-high": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        assert selection.booked_deals == []
+        entry = selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["struck_cpm"] == 11.0
+        assert entry["reserved_spend"] == 5_500.0
+        assert selection.remaining_budget == pytest.approx(100_000.0 - 5_500.0)
 
 
 class TestBookedPriceMismatchHelper:

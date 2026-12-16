@@ -2333,7 +2333,9 @@ class MultiSellerOrchestrator:
         deal that fails that check exists on the seller but is NOT a clean
         booking: it goes to ``failed_bookings`` as ``booked_price_mismatch``
         with the agreed and struck prices and the deal id, takes a deal
-        slot and reserves its spend, and is left to the operator to
+        slot, reserves its cost at the struck price (``reserved_spend``;
+        ``over_budget`` is set when that exceeds the remaining budget the
+        agreed commitment had cleared), and is left to the operator to
         reconcile.
 
         When `audience_plan` and a configured `capability_client` are both
@@ -2488,7 +2490,30 @@ class MultiSellerOrchestrator:
                     # not agree to. Not a clean booking: report it with both
                     # prices and the deal id, reserve its spend and slot, and
                     # leave reconciliation to the operator.
-                    reserved = nq.minimum_spend if nq.minimum_spend > 0 else 0.0
+                    #
+                    # Reserve what the deal actually costs: the struck CPM x
+                    # the confirmed impressions (falling back to the quoted
+                    # volume), floored at the minimum spend, as every clean
+                    # branch reserves its commitment (buyer-agent#163). The
+                    # agreed commitment was checked above but nothing was
+                    # deducted for it, so this is the quote's only
+                    # reservation and there is nothing to net off. An
+                    # unpriced deal can't be costed: it reserves the
+                    # commitment that was checked.
+                    struck_cost = _deal_cost(
+                        deal.pricing.final_cpm,
+                        deal.terms.impressions or nq.impressions,
+                    )
+                    reserved = (
+                        max(struck_cost, nq.minimum_spend)
+                        if struck_cost is not None
+                        else commitment
+                    )
+                    # The budget check cleared the AGREED commitment, not the
+                    # struck cost, so the deal may have put the line over
+                    # budget. It exists regardless: record it and flag it.
+                    budget_before = remaining_budget
+                    over_budget = reserved > budget_before + _BUDGET_EPSILON
                     remaining_budget -= reserved
                     entry = {
                         "quote_id": nq.quote_id,
@@ -2500,6 +2525,7 @@ class MultiSellerOrchestrator:
                         "struck_cpm": deal.pricing.final_cpm,
                         "max_cpm": max_cpm,
                         "reserved_spend": reserved,
+                        "over_budget": over_budget,
                         "error": mismatch,
                     }
                     if deg_log:
@@ -2509,7 +2535,8 @@ class MultiSellerOrchestrator:
                     logger.warning(
                         "Deal %s from seller %s (quote %s) was struck at %s CPM, not the "
                         "negotiated %.2f: flagged as booked_price_mismatch, not counted as "
-                        "booked; the deal exists and needs reconciliation",
+                        "booked; reserved %.2f (its cost at the struck price); the deal "
+                        "exists and needs reconciliation",
                         deal.deal_id,
                         nq.seller_id,
                         nq.quote_id,
@@ -2517,7 +2544,21 @@ class MultiSellerOrchestrator:
                         if deal.pricing.final_cpm is not None
                         else "an unpriced",
                         agreed,
+                        reserved,
                     )
+                    if over_budget:
+                        logger.warning(
+                            "Deal %s (quote %s) costs %.2f at the struck price, over the "
+                            "%.2f remaining budget that cleared its agreed commitment of "
+                            "%.2f; the deal exists, the line is over budget and the "
+                            "remaining budget is now %.2f",
+                            deal.deal_id,
+                            nq.quote_id,
+                            reserved,
+                            budget_before,
+                            commitment,
+                            remaining_budget,
+                        )
                     continue
 
                 booked_deals.append(deal)
