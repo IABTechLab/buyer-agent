@@ -47,7 +47,12 @@ _INSIGHTS_METRICS = ("spend", "impressions", "reach", "frequency", "clicks", "ct
 
 
 def _parse_jsonrpc_response(text: str, request_id: Any) -> dict[str, Any]:
-    """Return the JSON-RPC response for ``request_id`` from a JSON or SSE body."""
+    """Return the JSON-RPC response for ``request_id`` from a JSON or SSE body.
+
+    An error with a null id (the server couldn't read the request) is
+    returned too. Anything else raises ``MetaAPIError`` naming the ids seen,
+    so notifications and other requests' responses are never taken as ours.
+    """
     body = text.strip()
     if body.startswith("{"):
         candidates = [body]
@@ -69,15 +74,24 @@ def _parse_jsonrpc_response(text: str, request_id: Any) -> dict[str, Any]:
         if isinstance(message, dict):
             messages.append(message)
 
+    if not messages:
+        raise MetaAPIError(f"Meta MCP returned an unparseable response: {body[:200]!r}")
     for message in messages:
-        if message.get("id") == request_id and ("result" in message or "error" in message):
+        message_id = message.get("id")
+        if (
+            not isinstance(message_id, bool)
+            and message_id == request_id
+            and ("result" in message or "error" in message)
+        ):
             return message
     for message in messages:
-        if "result" in message or "error" in message:
+        if "id" in message and message["id"] is None and "error" in message:
             return message
-    if messages:
-        return messages[-1]
-    raise MetaAPIError(f"Meta MCP returned an unparseable response: {body[:200]!r}")
+    seen = [message["id"] for message in messages if "id" in message]
+    raise MetaAPIError(
+        f"Meta MCP sent no response for request id {request_id!r} "
+        f"(ids seen: {seen or 'none'}, {len(messages)} message(s))"
+    )
 
 
 def _normalize_insight_row(row: dict[str, Any], campaign_id: str) -> dict[str, Any]:

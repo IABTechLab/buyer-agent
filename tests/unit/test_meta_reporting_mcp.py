@@ -197,3 +197,59 @@ class TestMetaReportingToolOverTransport:
             result = MetaReportingTool()._run(["camp_1"])
 
         assert "Campaign camp_1: Error — ads_get_ad_entities: Tool is not available" in result
+
+
+class TestMetaReportingToolProtocolMismatch:
+    """A stream with no response for our request is a transport problem, not a missing campaign."""
+
+    @staticmethod
+    def _transport(insights_events):
+        import json
+
+        import httpx
+
+        import ad_buyer.clients.meta_ads_mcp_client as mcp_module
+
+        def handler(request):
+            body = json.loads(request.content)
+            if body["method"] == "tools/list":
+                events = [{"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}]
+            else:
+                events = insights_events
+            sse = "".join("event: message\ndata: " + json.dumps(e) + "\n\n" for e in events)
+            return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+        real_client = httpx.AsyncClient
+        return patch.object(
+            mcp_module.httpx,
+            "AsyncClient",
+            lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+        )
+
+    NOTIFICATION = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}
+    OTHER = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {"content": [{"type": "text", "text": '{"ad_entities": "[]"}'}]},
+    }
+
+    def test_notification_only_is_an_error_not_not_found(self):
+        with _mcp_configured(), self._transport([self.NOTIFICATION]):
+            result = MetaReportingTool()._run(["camp_1"])
+
+        assert "Campaign camp_1: Error — Meta MCP sent no response for request id 1" in result
+        assert "not found" not in result
+
+    def test_another_requests_response_is_an_error_not_not_found(self):
+        with _mcp_configured(), self._transport([self.NOTIFICATION, self.OTHER]):
+            result = MetaReportingTool()._run(["camp_1"])
+
+        assert "ids seen: [7]" in result
+        assert "not found" not in result
+
+    def test_our_empty_response_is_still_not_found(self):
+        ours = {**self.OTHER, "id": 1}
+        with _mcp_configured(), self._transport([self.NOTIFICATION, ours]):
+            result = MetaReportingTool()._run(["camp_1"])
+
+        assert "Campaign camp_1: No data — not found in ad account act_1" in result
