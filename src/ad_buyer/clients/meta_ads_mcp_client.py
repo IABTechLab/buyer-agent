@@ -208,7 +208,7 @@ class MetaAdsMCPClient:
         daily_budget_cents: int,
     ) -> dict[str, Any]:
         """Create a campaign in PAUSED state. objective must be an ODAX value."""
-        return await self._call_tool(
+        return await self._create_paused(
             "ads_create_campaign",
             {
                 "ad_account_id": self._ad_account_id,
@@ -217,7 +217,50 @@ class MetaAdsMCPClient:
                 "buying_type": "AUCTION",
                 "campaign_daily_budget": daily_budget_cents,
             },
+            entity_type="campaign",
+            id_key="campaign_id",
         )
+
+    def _accepts(self, tool_name: str, param: str) -> bool:
+        schema = (self._tools.get(tool_name) or {}).get("inputSchema") or {}
+        return param in (schema.get("properties") or {})
+
+    async def _create_paused(
+        self, tool_name: str, arguments: dict[str, Any], entity_type: str, id_key: str
+    ) -> Any:
+        """Create an entity and make sure it is PAUSED, never relying on Meta's default.
+
+        ``status: PAUSED`` is sent when the tool's schema takes a status. The
+        entity is paused right after create when it wasn't sent, or when the
+        response reports another status. If that pause fails, the entity is
+        deleted and ``MetaAPIError`` is raised, so nothing is left running.
+        """
+        sent_status = self._accepts(tool_name, "status")
+        if sent_status:
+            arguments = {**arguments, "status": "PAUSED"}
+        created = await self._call_tool(tool_name, arguments)
+        if not isinstance(created, dict):
+            return created
+        entity_id = created.get(id_key) or created.get("id")
+        status = created.get("status")
+        if not entity_id or status == "PAUSED" or (sent_status and status is None):
+            return created
+        try:
+            result = await self._update_entity_status(entity_id, entity_type, "PAUSED")
+            if isinstance(result, dict) and result.get("success") is False:
+                raise MetaAPIError(f"ads_update_entity: {result}")
+        except Exception as exc:
+            try:
+                await self._update_entity_status(entity_id, entity_type, "DELETED")
+                outcome = "deleted it"
+            except Exception:
+                logger.exception("Could not delete unpaused Meta %s %s", entity_type, entity_id)
+                outcome = "could not delete it"
+            raise MetaAPIError(
+                f"{tool_name}: created {entity_type} {entity_id} but could not pause it "
+                f"({exc}); {outcome}"
+            ) from exc
+        return {**created, "status": "PAUSED"}
 
     async def _update_entity_status(
         self, entity_id: str, entity_type: str, status: str
@@ -284,7 +327,7 @@ class MetaAdsMCPClient:
             "geo_locations": {"countries": targeting_countries},
             "publisher_platforms": ["facebook", "instagram"],
         }
-        return await self._call_tool(
+        return await self._create_paused(
             "ads_create_ad_set",
             {
                 "ad_account_id": self._ad_account_id,
@@ -294,6 +337,8 @@ class MetaAdsMCPClient:
                 "billing_event": billing_event,
                 "targeting": json.dumps(targeting),
             },
+            entity_type="ad_set",
+            id_key="ad_set_id",
         )
 
     # ── Creative ──────────────────────────────────────────────────────────
