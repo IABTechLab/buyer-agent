@@ -367,11 +367,11 @@ class TestCampaign:
     @pytest.mark.asyncio
     async def test_create_campaign_uses_ads_create_campaign_tool(self):
         client = _client(ad_account_id="act_999")
-        mock_tool = AsyncMock(return_value={"id": "camp_1"})
+        mock_tool = AsyncMock(return_value={"id": "camp_1", "status": "PAUSED"})
         with patch.object(client, "_call_tool", new=mock_tool):
             result = await client.create_campaign("My Campaign", "OUTCOME_AWARENESS", 5000)
 
-        assert result == {"id": "camp_1"}
+        assert result == {"id": "camp_1", "status": "PAUSED"}
         mock_tool.assert_called_once_with(
             "ads_create_campaign",
             {
@@ -438,11 +438,38 @@ class TestEntityStatus:
         assert mock_tool.call_args.args[1]["entity_id"] == "ad_1"
 
 
+class TestEntityStatusResult:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("call", "tool"),
+        [
+            (lambda c: c.activate("c1"), "ads_activate_entity"),
+            (lambda c: c.pause("c1"), "ads_update_entity"),
+            (lambda c: c.delete("c1"), "ads_update_entity"),
+            (lambda c: c.update_ad("a1", "PAUSED"), "ads_update_entity"),
+        ],
+        ids=["activate", "pause", "delete", "update_ad"],
+    )
+    async def test_success_false_raises(self, call, tool):
+        client = _client()
+        refused = {"success": False, "error": "denied"}
+        with patch.object(client, "_call_tool", new=AsyncMock(return_value=refused)):
+            with pytest.raises(MetaAPIError, match=f"{tool}: .*denied"):
+                await call(client)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("result", [{"success": True}, {}, {"status": "PAUSED"}, "ok"])
+    async def test_other_results_are_returned(self, result):
+        client = _client()
+        with patch.object(client, "_call_tool", new=AsyncMock(return_value=result)):
+            assert await client.pause("c1") == result
+
+
 class TestAdSet:
     @pytest.mark.asyncio
     async def test_create_adset_builds_expected_targeting(self):
         client = _client()
-        mock_tool = AsyncMock(return_value={"id": "adset_1"})
+        mock_tool = AsyncMock(return_value={"id": "adset_1", "status": "PAUSED"})
         with patch.object(client, "_call_tool", new=mock_tool):
             await client.create_adset("camp_1", "AdSet A", "REACH", "IMPRESSIONS", ["US", "CA"])
 
@@ -457,6 +484,147 @@ class TestAdSet:
             "geo_locations": {"countries": ["US", "CA"]},
             "publisher_platforms": ["facebook", "instagram"],
         }
+
+
+def _tools_taking_status(*names):
+    return {
+        name: {"name": name, "inputSchema": {"properties": {"status": {"type": "string"}}}}
+        for name in names
+    }
+
+
+def _pause_call(entity_id, entity_type, status="PAUSED"):
+    return (
+        "ads_update_entity",
+        {
+            "ad_account_id": "1",
+            "entity_id": entity_id,
+            "entity_type": entity_type,
+            "fields": json.dumps({"status": status}),
+        },
+    )
+
+
+CREATE = {
+    "campaign": (
+        lambda c: c.create_campaign("C", "OUTCOME_AWARENESS", 5000),
+        "ads_create_campaign",
+        "campaign_id",
+    ),
+    "ad_set": (
+        lambda c: c.create_adset("camp_1", "S", "REACH", "IMPRESSIONS", ["US"]),
+        "ads_create_ad_set",
+        "ad_set_id",
+    ),
+}
+
+
+@pytest.mark.parametrize("entity_type", ["campaign", "ad_set"])
+class TestCreatePaused:
+    @pytest.mark.asyncio
+    async def test_status_sent_when_the_tool_takes_it(self, entity_type):
+        create, tool, id_key = CREATE[entity_type]
+        client = _client()
+        client._tools = _tools_taking_status(tool)
+        mock_tool = AsyncMock(return_value={id_key: "E1"})
+        with patch.object(client, "_call_tool", new=mock_tool):
+            result = await create(client)
+
+        assert mock_tool.await_count == 1
+        assert mock_tool.call_args.args[1]["status"] == "PAUSED"
+        assert result == {id_key: "E1"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tools", [{}, {"ads_create_campaign": {}}, {"x": {"inputSchema": 1}}])
+    async def test_paused_right_after_create_when_status_cannot_be_sent(self, entity_type, tools):
+        create, tool, id_key = CREATE[entity_type]
+        client = _client()
+        client._tools = tools
+        mock_tool = AsyncMock(side_effect=[{id_key: "E1"}, {"success": True}])
+        with patch.object(client, "_call_tool", new=mock_tool):
+            result = await create(client)
+
+        first, second = mock_tool.call_args_list
+        assert first.args[0] == tool and "status" not in first.args[1]
+        assert second.args == _pause_call("E1", entity_type)
+        assert result == {id_key: "E1", "status": "PAUSED"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sent", [True, False])
+    async def test_reported_active_is_paused(self, entity_type, sent):
+        create, tool, id_key = CREATE[entity_type]
+        client = _client()
+        client._tools = _tools_taking_status(tool) if sent else {}
+        mock_tool = AsyncMock(side_effect=[{id_key: "E1", "status": "ACTIVE"}, {"success": True}])
+        with patch.object(client, "_call_tool", new=mock_tool):
+            result = await create(client)
+
+        assert mock_tool.call_args_list[1].args == _pause_call("E1", entity_type)
+        assert result["status"] == "PAUSED"
+
+    @pytest.mark.asyncio
+    async def test_reported_paused_needs_no_second_call(self, entity_type):
+        create, _, id_key = CREATE[entity_type]
+        client = _client()
+        mock_tool = AsyncMock(return_value={id_key: "E1", "status": "PAUSED"})
+        with patch.object(client, "_call_tool", new=mock_tool):
+            await create(client)
+
+        assert mock_tool.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_plain_id_key_is_paused(self, entity_type):
+        create, _, _ = CREATE[entity_type]
+        client = _client()
+        mock_tool = AsyncMock(side_effect=[{"id": "E1"}, {"success": True}])
+        with patch.object(client, "_call_tool", new=mock_tool):
+            await create(client)
+
+        assert mock_tool.call_args_list[1].args == _pause_call("E1", entity_type)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("response", [{}, {"status": "ACTIVE"}, "created", []])
+    async def test_no_id_is_returned_for_the_caller_to_reject(self, entity_type, response):
+        create, _, _ = CREATE[entity_type]
+        client = _client()
+        mock_tool = AsyncMock(return_value=response)
+        with patch.object(client, "_call_tool", new=mock_tool):
+            assert await create(client) == response
+
+        assert mock_tool.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "pause",
+        [MetaAPIError("ads_update_entity: denied"), {"success": False}, httpx.ConnectError("x")],
+        ids=["tool-error", "success-false", "transport"],
+    )
+    async def test_failed_pause_deletes_and_raises(self, entity_type, pause):
+        create, tool, id_key = CREATE[entity_type]
+        client = _client()
+        mock_tool = AsyncMock(side_effect=[{id_key: "E1"}, pause, {"success": True}])
+        with patch.object(client, "_call_tool", new=mock_tool):
+            with pytest.raises(MetaAPIError, match=f"created {entity_type} E1 but could not pause"):
+                await create(client)
+
+        assert mock_tool.call_args_list[2].args == _pause_call("E1", entity_type, "DELETED")
+        assert mock_tool.await_count == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "delete",
+        [MetaAPIError("delete"), {"success": False, "error": "denied"}],
+        ids=["tool-error", "success-false"],
+    )
+    async def test_failed_delete_is_reported(self, entity_type, delete, caplog):
+        create, _, id_key = CREATE[entity_type]
+        client = _client()
+        mock_tool = AsyncMock(side_effect=[{id_key: "E1"}, {"success": False}, delete])
+        with patch.object(client, "_call_tool", new=mock_tool):
+            with pytest.raises(MetaAPIError, match="could not delete it"):
+                await create(client)
+
+        assert f"Could not delete unpaused Meta {entity_type} E1" in caplog.text
 
 
 class TestCreative:

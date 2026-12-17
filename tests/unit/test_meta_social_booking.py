@@ -572,7 +572,9 @@ class TestPickOptimizationGoal:
 
 def _meta_mcp_transport(responder):
     """Real MetaAdsMCPClient over a mocked HTTP layer that speaks the live
-    server's SSE framing; ``responder(tool_name)`` returns (payload, is_error)."""
+    server's SSE framing; ``responder(tool_name[, arguments])`` returns
+    (payload, is_error)."""
+    import inspect
     import json
 
     import httpx
@@ -584,7 +586,9 @@ def _meta_mcp_transport(responder):
         if body["method"] == "tools/list":
             result = {"tools": []}
         else:
-            payload, is_error = responder(body["params"]["name"])
+            params = body["params"]
+            args = (params["name"], params.get("arguments", {}))
+            payload, is_error = responder(*args[: len(inspect.signature(responder).parameters)])
             text = payload if isinstance(payload, str) else json.dumps(payload)
             result = {"content": [{"type": "text", "text": text}], "isError": is_error}
         sse = "data: " + json.dumps({"jsonrpc": "2.0", "id": 1, "result": result})
@@ -626,6 +630,86 @@ class TestMetaMcpBookingOverTransport:
         assert result["booked"] == 1
         line = flow.state.booked_lines[0]
         assert (line.deal_id, line.line_id, line.booking_status) == ("C1", "S1", "paused")
+
+    def test_campaign_and_adset_are_paused_explicitly(self):
+        calls = []
+
+        def responder(tool, arguments):
+            calls.append((tool, arguments.get("entity_type"), arguments.get("fields")))
+            if tool == "ads_create_campaign":
+                return {"campaign_id": "C1", "status": "ACTIVE"}, False
+            if tool == "ads_create_ad_set":
+                return {"ad_set_id": "S1"}, False
+            return {"success": True}, False
+
+        flow = _flow_with_approved([_make_recommendation("soc-1", "social")])
+        with self._settings(), _meta_mcp_transport(responder):
+            result = flow._execute_bookings()
+
+        assert result["booked"] == 1
+        paused = '{"status": "PAUSED"}'
+        assert calls == [
+            ("ads_create_campaign", None, None),
+            ("ads_update_entity", "campaign", paused),
+            ("ads_create_ad_set", None, None),
+            ("ads_update_entity", "ad_set", paused),
+        ]
+
+    def test_adset_that_cannot_be_paused_fails_the_booking_and_is_removed(self):
+        calls = []
+
+        def responder(tool, arguments):
+            calls.append((tool, arguments.get("entity_type"), arguments.get("fields")))
+            if tool == "ads_create_campaign":
+                return {"campaign_id": "C1", "status": "PAUSED"}, False
+            if tool == "ads_create_ad_set":
+                return {"ad_set_id": "S1", "status": "ACTIVE"}, False
+            if arguments.get("fields") == '{"status": "PAUSED"}':
+                return "Permission denied", True
+            return {"success": True}, False
+
+        flow = _flow_with_approved([_make_recommendation("soc-1", "social")])
+        with self._settings(), _meta_mcp_transport(responder):
+            flow._execute_bookings()
+
+        assert flow.state.booked_lines == []
+        assert any("created ad_set S1 but could not pause" in e for e in flow.state.errors)
+        deleted = '{"status": "DELETED"}'
+        assert ("ads_update_entity", "ad_set", deleted) in calls
+        assert ("ads_update_entity", "campaign", deleted) in calls
+
+    def test_refused_pause_and_delete_are_not_reported_as_deleted(self, caplog):
+        def responder(tool, arguments):
+            if tool == "ads_create_campaign":
+                return {"campaign_id": "C1", "status": "ACTIVE"}, False
+            if tool == "ads_update_entity":
+                return {"success": False, "error": "denied"}, False
+            return {"ad_set_id": "S1"}, False
+
+        flow = _flow_with_approved([_make_recommendation("soc-1", "social")])
+        with self._settings(), _meta_mcp_transport(responder):
+            flow._execute_bookings()
+
+        assert flow.state.booked_lines == []
+        [error] = [e for e in flow.state.errors if "C1" in e]
+        assert "could not pause it" in error
+        assert error.endswith("; could not delete it")
+        assert "Could not delete unpaused Meta campaign C1" in caplog.text
+
+    def test_refused_cleanup_delete_is_logged(self, caplog):
+        def responder(tool, arguments):
+            if tool == "ads_create_campaign":
+                return {"campaign_id": "C1", "status": "PAUSED"}, False
+            if tool == "ads_create_ad_set":
+                return "Invalid targeting", True
+            return {"success": False, "error": "denied"}, False
+
+        flow = _flow_with_approved([_make_recommendation("soc-1", "social")])
+        with self._settings(), _meta_mcp_transport(responder):
+            flow._execute_bookings()
+
+        assert flow.state.booked_lines == []
+        assert "Could not delete orphaned Meta campaign C1" in caplog.text
 
     def test_meta_tool_error_surfaces_meta_message_in_booking_failure(self):
         flow = _flow_with_approved([_make_recommendation("soc-1", "social")])

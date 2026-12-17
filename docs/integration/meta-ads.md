@@ -84,6 +84,8 @@ After the user approves recommendations, the buyer agent creates two resources p
 | 1 | `POST /act_{id}/campaigns` | PAUSED |
 | 2 | `POST /act_{id}/adsets` | PAUSED |
 
+On the MCP path (`META_USE_MCP=true`), `ads_create_campaign` and `ads_create_ad_set` are sent `status: PAUSED` when Meta's tool schema takes a status. Otherwise each is paused with `ads_update_entity` right after it is created, unless Meta reports it as `PAUSED` already. If that pause fails, the new campaign or ad set is deleted and the booking fails. If Meta refuses the delete too, the booking error says `could not delete it` and the failure is logged: stop that campaign or ad set in Meta Ads Manager.
+
 !!! note "Creative step"
     Ad creative creation (step 3) requires an uploaded image asset. This step is skipped — campaign and ad set creation is sufficient to confirm booking.
 
