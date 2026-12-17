@@ -4,6 +4,7 @@
 """Tests for client-side API key authentication (outbound to sellers)."""
 
 import ast
+import errno
 import os
 import stat
 import sys
@@ -436,3 +437,41 @@ class TestBookingCredentialCallSites:
             "the factory carries no credential and 401s at a seller running "
             "seller-agent #77."
         )
+
+
+class TestApiKeyStoreAtomicSave:
+    """Issue #180: a failed save must not destroy the previously stored keys."""
+
+    def test_failed_write_keeps_the_previous_keys(self, tmp_path, monkeypatch):
+        path = tmp_path / "keys.json"
+        ApiKeyStore(store_path=path).add_key("http://seller-a", "key-a")
+
+        real_fdopen = os.fdopen
+
+        def disk_full(fd, *args, **kwargs):
+            handle = real_fdopen(fd, *args, **kwargs)
+
+            def fail(_):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+            handle.write = fail
+            return handle
+
+        monkeypatch.setattr(os, "fdopen", disk_full)
+        with pytest.raises(OSError):
+            ApiKeyStore(store_path=path).add_key("http://seller-b", "key-b")
+        monkeypatch.undo()
+
+        assert ApiKeyStore(store_path=path).get_key("http://seller-a") == "key-a"
+        assert os.listdir(tmp_path) == ["keys.json"]
+
+    def test_symlinked_store_stays_a_symlink(self, tmp_path):
+        target = tmp_path / "real.json"
+        target.write_text("{}")
+        link = tmp_path / "keys.json"
+        link.symlink_to(target)
+
+        ApiKeyStore(store_path=link).add_key("http://seller-a", "key-a")
+
+        assert link.is_symlink()
+        assert ApiKeyStore(store_path=target).get_key("http://seller-a") == "key-a"
