@@ -100,7 +100,9 @@ class TestCall:
     async def test_sends_jsonrpc_payload_with_params(self):
         client = _client()
         client._client = AsyncMock(spec=httpx.AsyncClient)
-        client._client.post.return_value = _response(json_body={"result": {"ok": True}})
+        client._client.post.return_value = _response(
+            json_body={"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}
+        )
 
         result = await client._call("tools/call", {"name": "x"})
 
@@ -118,21 +120,61 @@ class TestCall:
     async def test_omits_params_key_when_empty(self):
         client = _client()
         client._client = AsyncMock(spec=httpx.AsyncClient)
-        client._client.post.return_value = _response(json_body={"result": {}})
+        client._client.post.return_value = _response(
+            json_body={"jsonrpc": "2.0", "id": 1, "result": {}}
+        )
 
         await client._call("tools/list", {})
 
         assert "params" not in client._client.post.call_args.kwargs["json"]
 
     @pytest.mark.asyncio
-    async def test_result_falls_back_to_full_body_when_no_result_key(self):
+    @pytest.mark.parametrize(
+        ("body", "seen"),
+        [
+            ({"tools": []}, "none"),
+            ({"jsonrpc": "2.0", "result": {"tools": []}}, "none"),
+            ({"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}, "[2]"),
+            ({"jsonrpc": "2.0", "id": "1", "result": {"tools": []}}, "['1']"),
+            ({"jsonrpc": "2.0", "id": True, "result": {"tools": []}}, "[True]"),
+            ({"jsonrpc": "2.0", "id": 2, "error": {"code": 1, "message": "theirs"}}, "[2]"),
+            ({"jsonrpc": "2.0", "id": 1}, "[1]"),
+            ({"jsonrpc": "2.0", "id": None, "result": {"tools": []}}, "[None]"),
+            ({"jsonrpc": "2.0", "method": "notifications/message", "params": {}}, "none"),
+        ],
+        ids=[
+            "bare-body",
+            "no-id",
+            "other-id",
+            "string-id",
+            "bool-id",
+            "other-error",
+            "ours-without-result",
+            "null-id-result",
+            "notification",
+        ],
+    )
+    async def test_body_without_our_response_raises(self, body, seen):
         client = _client()
         client._client = AsyncMock(spec=httpx.AsyncClient)
-        client._client.post.return_value = _response(json_body={"tools": []})
+        client._client.post.return_value = _response(json_body=body)
 
-        result = await client._call("tools/list", {})
+        with pytest.raises(MetaAPIError, match="no response for request id 1") as raised:
+            await client._call("tools/list", {})
 
-        assert result == {"tools": []}
+        assert f"ids seen: {seen}" in str(raised.value)
+        assert "theirs" not in str(raised.value)
+
+    @pytest.mark.asyncio
+    async def test_error_with_null_id_is_reported(self):
+        client = _client()
+        client._client = AsyncMock(spec=httpx.AsyncClient)
+        client._client.post.return_value = _response(
+            json_body={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse"}}
+        )
+
+        with pytest.raises(MetaAPIError, match="-32700: Parse"):
+            await client._call("tools/list", {})
 
     @pytest.mark.asyncio
     async def test_401_raises_auth_error(self):
@@ -166,7 +208,11 @@ class TestCall:
         client = _client()
         client._client = AsyncMock(spec=httpx.AsyncClient)
         client._client.post.return_value = _response(
-            json_body={"error": {"code": -32601, "message": "No handler found"}}
+            json_body={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {"code": -32601, "message": "No handler found"},
+            }
         )
 
         with pytest.raises(MetaAPIError, match="No handler found"):
@@ -176,7 +222,7 @@ class TestCall:
     async def test_parses_sse_formatted_response(self):
         client = _client()
         client._client = AsyncMock(spec=httpx.AsyncClient)
-        sse_body = 'data: {"result": {"tools": []}}\n\n'
+        sse_body = 'data: {"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}\n\n'
         client._client.post.return_value = _response(text=sse_body)
 
         result = await client._call("tools/list", {})
