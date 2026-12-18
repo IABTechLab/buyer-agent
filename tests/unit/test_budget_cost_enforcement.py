@@ -11,7 +11,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ad_buyer.booking.quote_normalizer import NormalizedQuote, QuoteNormalizer
+from ad_buyer.clients.deals_client import DealBookingOutcomeUnknown
 from ad_buyer.models.deals import (
+    DealBookingRequest,
     DealResponse,
     PricingInfo,
     ProductInfo,
@@ -586,6 +588,51 @@ class TestApprovedHoldCost:
         )
         assert outcome["status"] == "booked"  # booked, not undone
         assert "costing 4000.00, above the 3400.00 reserved" in caplog.text
+
+
+class TestConfirmedBookingCost:
+    """A booking whose answer was lost warns like a held one (issue #187)."""
+
+    @staticmethod
+    async def _lose_then_confirm(orchestrator, confirmed):
+        """Book A (3,400 reserved) with no answer, then confirm it as ``confirmed``."""
+        book = orchestrator._deals_client_factory(_url("A")).book_deal
+        book.side_effect = DealBookingOutcomeUnknown(
+            "timed out",
+            status_code=0,
+            error_code="timeout",
+            quote_id="A",
+            idempotency_key="key-A",
+            booking_request=DealBookingRequest(quote_id="A"),
+        )
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=[_quote("A", 6.8, 500_000)],
+            budget=5_000.0,
+            count=1,
+            quote_seller_map={"A": _url("A")},
+        )
+        (entry,) = selection.unconfirmed_bookings
+        book.side_effect = None
+        book.return_value = confirmed
+        return await orchestrator.confirm_unconfirmed_booking(entry)
+
+    @pytest.mark.asyncio
+    async def test_confirmed_above_the_reserved_cost_is_logged(self, orchestrator, clients, caplog):
+        outcome = await self._lose_then_confirm(orchestrator, _deal("A", 8.0, 500_000))
+
+        assert outcome["status"] == "booked"  # booked, not undone
+        assert "Unconfirmed booking of quote A was confirmed as deal" in caplog.text
+        assert "costing 4000.00, above the 3400.00 reserved" in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("cpm", "impressions"), [(6.8, 500_000), (5.0, 500_000), (8.0, None)])
+    async def test_no_warning_without_a_known_overspend(
+        self, orchestrator, clients, caplog, cpm, impressions
+    ):
+        outcome = await self._lose_then_confirm(orchestrator, _deal("A", cpm, impressions))
+
+        assert outcome["status"] == "booked"
+        assert "above the" not in caplog.text
 
 
 class TestHeldBookingOverHttp:

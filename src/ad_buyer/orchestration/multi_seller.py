@@ -130,6 +130,26 @@ def _deal_cost(cpm: float | None, impressions: int | None) -> float | None:
     return round(cpm * impressions / 1000.0, 2)
 
 
+def _warn_if_above_reserved(entry: dict[str, Any], deal: DealResponse, resolved: str) -> None:
+    """Log a late booking that costs more than ``entry`` reserved for it.
+
+    The seller can confirm a higher CPM or volume than was quoted. The deal
+    is booked either way; this only makes the overspend visible.
+    """
+    reserved = float(entry.get("reserved_spend") or 0.0)
+    booked_cost = _deal_cost(deal.pricing.final_cpm, deal.terms.impressions)
+    if booked_cost is not None and booked_cost > reserved + _BUDGET_EPSILON:
+        logger.warning(
+            "%s of quote %s was %s as deal %s costing %.2f, above the %.2f reserved for it",
+            "Held booking" if resolved == "approved" else "Unconfirmed booking",
+            entry["quote_id"],
+            resolved,
+            deal.deal_id,
+            booked_cost,
+            reserved,
+        )
+
+
 class _SellerIncompatibleForCampaign(Exception):
     """Internal signal: seller cannot fulfill the campaign's audience plan.
 
@@ -2465,6 +2485,7 @@ class MultiSellerOrchestrator:
             return outcome
 
         outcome.update(status="booked", deal=deal)
+        _warn_if_above_reserved(entry, deal, "confirmed")
         await self._emit(
             EventType.DEAL_BOOKED,
             payload={
@@ -2552,19 +2573,7 @@ class MultiSellerOrchestrator:
             return outcome
 
         outcome.update(status="booked", deal=deal)
-        reserved = float(pending.get("reserved_spend") or 0.0)
-        booked_cost = _deal_cost(deal.pricing.final_cpm, deal.terms.impressions)
-        if booked_cost is not None and booked_cost > reserved + _BUDGET_EPSILON:
-            # The approved deal costs more than the hold reserved (the seller
-            # confirmed a higher CPM or volume): it is booked, but say so.
-            logger.warning(
-                "Held booking of quote %s was approved as deal %s costing %.2f, above "
-                "the %.2f reserved for it",
-                quote_id,
-                deal.deal_id,
-                booked_cost,
-                reserved,
-            )
+        _warn_if_above_reserved(pending, deal, "approved")
         if pending.get("degradation_log"):
             outcome["degradation_log"] = pending["degradation_log"]
         await self._emit(
