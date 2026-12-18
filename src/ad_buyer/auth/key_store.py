@@ -19,12 +19,12 @@ import base64
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 _DIR_MODE = 0o700
-_FILE_MODE = 0o600
 
 _DEFAULT_STORE_PATH = Path.home() / ".ad_buyer" / "seller_keys.json"
 
@@ -104,14 +104,20 @@ class ApiKeyStore:
             parent.chmod(_DIR_MODE)
         encoded = {url: base64.b64encode(key.encode()).decode() for url, key in self._keys.items()}
         payload = json.dumps(encoded, indent=2, sort_keys=True)
-        # Tighten a file an older version left world-readable before writing
-        # keys into it, and create new files owner-only so the keys are never
-        # readable by other users, not even briefly.
-        if self._path.exists():
-            self._path.chmod(_FILE_MODE)
-        fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _FILE_MODE)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
+        # Write a sibling temp file and rename it over the store, so a crash or
+        # full disk mid-write leaves the previous keys intact. mkstemp creates
+        # it owner-only; realpath keeps a symlinked store a symlink.
+        target = Path(os.path.realpath(self._path))
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     # ------------------------------------------------------------------
     # Utilities
