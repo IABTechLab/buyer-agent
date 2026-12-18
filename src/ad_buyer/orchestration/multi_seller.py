@@ -141,6 +141,81 @@ class _SellerIncompatibleForCampaign(Exception):
     """
 
 
+def _agreed_cpms_by_quote(negotiations: list[dict[str, Any]]) -> dict[str, float]:
+    """Map each bookable negotiated quote id to the price agreed for it.
+
+    In book-original mode that is the original quote (``quote_id``); in
+    re-quote mode it is the fresh quote (``requoted_quote_id``). Only
+    accepted negotiations with a price count.
+    """
+    agreed: dict[str, float] = {}
+    for record in negotiations:
+        if record.get("outcome") != "accepted" or record.get("agreed_cpm") is None:
+            continue
+        quote_id = record.get("requoted_quote_id") or record.get("quote_id")
+        if quote_id:
+            agreed[str(quote_id)] = float(record["agreed_cpm"])
+    return agreed
+
+
+def _booked_price_mismatch(agreed: float, deal: DealResponse, max_cpm: float | None) -> str | None:
+    """Explain why a negotiated booking was NOT struck at the agreed price.
+
+    Returns None when the seller struck exactly ``agreed`` (compared as
+    integer micros, the unit money is defined in on the wire, so a ragged
+    float that round-tripped through micros still matches while one micro
+    of real difference does not) and, when ``max_cpm`` is given, at or
+    below it. Otherwise returns the reason. Fails closed: an unpriced deal
+    or an unconvertible price is a mismatch.
+    """
+    struck = deal.pricing.final_cpm
+    if struck is None:
+        return (
+            f"deal {deal.deal_id} came back unpriced but the negotiated price was "
+            f"{agreed:.2f}; the deal exists and needs reconciliation"
+        )
+    agreed_money = _money_from_float(agreed)
+    struck_money = _money_from_float(struck)
+    if (
+        agreed_money is None
+        or struck_money is None
+        or struck_money.amount_micros != agreed_money.amount_micros
+    ):
+        return (
+            f"deal {deal.deal_id} was struck at {struck:.2f} CPM but the negotiated "
+            f"price was {agreed:.2f}; the deal exists and needs reconciliation"
+        )
+    if max_cpm is not None and struck > max_cpm:
+        # Unreachable while the walk guard keeps agreed <= max_cpm, kept so a
+        # future regression there still cannot book above the ceiling quietly.
+        return (
+            f"deal {deal.deal_id} was struck at {struck:.2f} CPM, above the buyer's "
+            f"ceiling {max_cpm:.2f}; the deal exists and needs reconciliation"
+        )
+    return None
+
+
+def _merge_negotiated_results(
+    quote_results: list[SellerQuoteResult],
+    negotiated_results: list[SellerQuoteResult],
+) -> list[SellerQuoteResult]:
+    """Fold negotiated results into the quote pool.
+
+    A result re-priced on the ORIGINAL quote id replaces that quote's entry,
+    so the pool never carries two prices for one quote id (downstream
+    quote-id lookups such as ``quote_seller_map`` would otherwise see
+    whichever came last). A fresh re-quote (legacy mode) has its own id and
+    is appended, leaving the original above-ceiling entry in place for the
+    ranking filter to discard as before.
+    """
+    by_quote_id = {r.quote.quote_id: r for r in negotiated_results if r.quote is not None}
+    merged = [
+        by_quote_id.pop(r.quote.quote_id, r) if r.quote is not None else r for r in quote_results
+    ]
+    merged.extend(by_quote_id.values())
+    return merged
+
+
 def _is_audience_plan_unsupported(exc: DealsClientError) -> bool:
     """True when the seller error is the structured audience-plan rejection.
 
@@ -271,12 +346,39 @@ class NegotiationConfig:
             not bound negotiation calls. Default 720 s mirrors
             ``Settings.negotiation_timeout_seconds``
             (env ``NEGOTIATION_TIMEOUT_SECONDS``).
+        requote_after_agreement: How the buyer books after a negotiation
+            concludes accepted at price P. Default True (re-quote): the
+            buyer re-requests a quote with ``target_cpm`` = P and books
+            that fresh quote, refusing to book unless it comes back at
+            exactly P as integer micros (``_requote_at_agreed_price``).
+            When False (book-original): the buyer books the ORIGINAL
+            quote id and relies on the seller striking P at booking
+            (seller-agent ``deal_service.book_deal`` resolves the accepted
+            negotiation from the quote id, seller #96).
+
+            Why re-quote is still the default: seller ``main`` indexes an
+            accepted negotiation by quote only when it went through a
+            counter-offer (``negotiation_service.submit_proposal`` persists
+            the negotiation only when a ``NegotiationHistory`` was opened).
+            When the seller accepts the buyer's opening proposal outright,
+            nothing is indexed, and booking the original quote strikes
+            the QUOTED price, above the buyer's ceiling. Until the seller
+            indexes accepted proposals too (seller-agent #199, which needs
+            ``quote_id`` on the opening ``POST /proposals``; the buyer now
+            sends it), re-quote is the safe mode: against a seller that
+            prices from its rate card
+            and ignores ``target_cpm`` (seller #91) it refuses to book
+            (``requote_price_mismatch``) rather than overpaying. In
+            book-original mode, ``select_and_book`` compares the struck
+            ``final_cpm`` with P after booking and reports a mismatch as
+            ``booked_price_mismatch`` instead of a clean booking.
     """
 
     enabled: bool = True
     band: float = 1.25
     max_rounds: int = 3
     timeout_seconds: float = 720.0
+    requote_after_agreement: bool = True
 
     @classmethod
     def from_settings(cls, settings: Any) -> NegotiationConfig:
@@ -286,6 +388,7 @@ class NegotiationConfig:
             band=settings.negotiation_band,
             max_rounds=settings.negotiation_max_rounds,
             timeout_seconds=settings.negotiation_timeout_seconds,
+            requote_after_agreement=settings.negotiation_requote_after_agreement,
         )
 
 
@@ -526,6 +629,11 @@ class DealSelection:
     Attributes:
         booked_deals: List of successfully booked DealResponses.
         failed_bookings: List of dicts with quote_id and error details.
+            Includes ``error_code: "booked_price_mismatch"`` entries for
+            negotiated quotes the seller booked at a price other than the
+            agreed one (``agreed_cpm``, ``struck_cpm``, ``deal_id``). Those
+            deals EXIST on the seller and are not in ``booked_deals``; they
+            need operator reconciliation.
         total_spend: Total estimated spend across booked deals.
         remaining_budget: Budget remaining after booking.
         incompatible_sellers: Seller IDs the orchestrator decided not to
@@ -575,8 +683,10 @@ class OrchestrationResult:
     Attributes:
         discovered_sellers: Sellers found via registry discovery.
         quote_results: Raw results from parallel quote requests. When a
-            negotiation concluded successfully, the fresh re-quote at the
-            agreed price appears here alongside the original results.
+            negotiation concluded accepted, that seller's entry is the
+            original quote re-priced at the agreed CPM (the negotiation
+            record keeps the quoted price). In legacy re-quote mode the
+            fresh re-quote appears here alongside the original results.
         ranked_quotes: Quotes after normalization and ranking.
         selection: The deal selection and booking result.
         negotiations: One record per negotiation attempt on an
@@ -585,7 +695,8 @@ class OrchestrationResult:
             (``accepted`` / ``walked_away`` / ``rejected`` /
             ``unavailable`` / ``requote_failed`` /
             ``requote_above_ceiling`` / ``requote_price_mismatch``),
-            agreed CPM, and the fresh quote id when re-quoted.
+            agreed CPM, and the fresh quote id when re-quoted (legacy
+            re-quote mode only; None when the original quote is booked).
     """
 
     discovered_sellers: list[AgentCard]
@@ -1622,9 +1733,11 @@ class MultiSellerOrchestrator:
         the ranking filter exactly as before).
 
         Returns:
-            (new_quote_results, negotiation_records): fresh re-quotes at
-            the agreed price for successful negotiations, plus one record
-            per attempt for observability.
+            (new_quote_results, negotiation_records): one bookable result
+            per successful negotiation -- the original quote re-priced at
+            the agreed CPM (or, in legacy re-quote mode, a fresh re-quote
+            at that price) -- plus one record per attempt for
+            observability.
         """
         band_limit = max_cpm * self._negotiation_config.band
         new_results: list[SellerQuoteResult] = []
@@ -1696,22 +1809,31 @@ class MultiSellerOrchestrator:
            ``NegotiationConfig.max_rounds`` seller responses, on a
            terminal reject, or when the seller's final offer stays above
            the ceiling.
-        3. On agreement at price P (always <= ``max_cpm``), re-request a
-           quote with ``target_cpm=P``. The seller's quote engine honors
-           an acceptable target as the quote's ``final_cpm``, and booking
-           strikes the deal at the fresh quote's price -- the only
-           contract-clean way to book a negotiated price today. Before the
-           fresh quote enters the ranked list -- i.e. before anything can
-           book it -- it must clear TWO independent guards: it must be
-           <= ``max_cpm`` (never book above the ceiling), and its
-           ``final_cpm`` must EQUAL P (never book a price we did not agree
-           to), compared as integer micros -- the unit money is defined in
-           on the wire -- with no tolerance window. The budget/spend-ceiling
-           gates remain the final arbiter.
+        3. On agreement at price P (always <= ``max_cpm``), make P the
+           price of the quote that gets booked. Which quote that is depends
+           on ``NegotiationConfig.requote_after_agreement``:
+
+           Re-quote mode (default True): re-request a quote with
+           ``target_cpm=P`` and book that fresh quote, which must clear
+           TWO independent guards before it enters the ranked list:
+           <= ``max_cpm`` (never book above the ceiling) and ``final_cpm``
+           EQUAL to P as integer micros (never book a price we did not
+           agree to). See ``_requote_at_agreed_price``.
+
+           Book-original mode (False): book the ORIGINAL quote. Every
+           negotiation message carried this quote's id, so a seller that
+           indexes the accepted negotiation by quote strikes P at booking,
+           not the quoted price (seller-agent ``deal_service.book_deal``).
+           Locally the quote is re-priced to P so ranking, the ceiling
+           filter and budget accounting all see the price that should be
+           struck. Because the seller may NOT have indexed it (seller
+           ``main`` only indexes negotiations that went through a counter),
+           ``select_and_book`` checks the struck ``final_cpm`` against P
+           after booking and flags a mismatch (``booked_price_mismatch``).
 
         Returns:
             (negotiated_result, record). ``negotiated_result`` is a
-            SellerQuoteResult wrapping the fresh at-agreed-price quote,
+            SellerQuoteResult wrapping the bookable at-agreed-price quote,
             or None when the buyer walked (the original quote stays
             discarded by the ceiling filter).
         """
@@ -1766,6 +1888,11 @@ class MultiSellerOrchestrator:
                 impressions=deal_params.impressions,
                 start_date=deal_params.flight_start,
                 end_date=deal_params.flight_end,
+                # Name the quote on the OPENING call too: an outright accept
+                # has no later message to carry it, and a seller that indexes
+                # accepted proposals by quote (seller-agent #199) needs it to
+                # strike the accepted price when this quote is booked.
+                quote_id=quote.quote_id,
             )
         except Exception as exc:  # noqa: BLE001 - negotiation is best-effort; walk honestly
             reason = _failure_reason(
@@ -1899,6 +2026,86 @@ class MultiSellerOrchestrator:
 
         record["agreed_cpm"] = agreed
 
+        if config.requote_after_agreement:
+            return await self._requote_at_agreed_price(
+                seller_url=seller_url,
+                seller_id=seller_id,
+                product_id=product_id,
+                deal_params=deal_params,
+                agreed=agreed,
+                max_cpm=max_cpm,
+                quote_cpm=quote_cpm,
+                record=record,
+                requested_product_id=requested_product_id,
+                resolution_outcome=resolution_outcome,
+            )
+
+        # ---- Book the ORIGINAL quote; the seller strikes the agreed price ----
+        # A seller that indexes the accepted negotiation by quote honors it at
+        # booking: booking ``quote_id`` strikes the AGREED price, not the quoted
+        # one. So the bookable quote is the original one, re-priced locally to
+        # the agreed CPM so ranking, the ceiling filter and budget accounting
+        # all see the price that should be struck. Re-quoting at
+        # ``target_cpm=agreed`` (the default mode above) stops working once the
+        # seller prices from its rate card and ignores ``target_cpm``.
+        #
+        # ``agreed <= max_cpm`` is guaranteed by the walk guard above, so the
+        # re-priced quote always clears the ceiling filter; the budget gates in
+        # select_and_book remain the final arbiter. What the seller actually
+        # strikes is checked there too, after booking (``booked_price_mismatch``).
+        negotiated_quote = quote.model_copy(
+            update={"pricing": quote.pricing.model_copy(update={"final_cpm": agreed})}
+        )
+
+        record["outcome"] = "accepted"
+        await self._emit_negotiation_concluded(record)
+
+        logger.info(
+            "Negotiation succeeded with seller %s: %.2f -> %.2f (ceiling %.2f); "
+            "booking quote %s at the agreed price",
+            seller_id,
+            quote_cpm,
+            agreed,
+            max_cpm,
+            quote.quote_id,
+        )
+        return (
+            SellerQuoteResult(
+                seller_id=seller_id,
+                seller_url=seller_url,
+                quote=negotiated_quote,
+                deal_type=deal_params.deal_type,
+                error=None,
+                # Same quote, same product: keep the resolution fields so the
+                # substitute check still sees them on the re-priced entry.
+                requested_product_id=requested_product_id,
+                resolution_outcome=resolution_outcome,
+            ),
+            record,
+        )
+
+    async def _requote_at_agreed_price(
+        self,
+        *,
+        seller_url: str,
+        seller_id: str,
+        product_id: str,
+        deal_params: DealParams,
+        agreed: float,
+        max_cpm: float,
+        quote_cpm: float,
+        record: dict[str, Any],
+        requested_product_id: str | None = None,
+        resolution_outcome: str | None = None,
+    ) -> tuple[SellerQuoteResult | None, dict[str, Any]]:
+        """Re-quote post-agreement path: re-quote at the agreed price and book that.
+
+        The default mode (``NegotiationConfig.requote_after_agreement``), and
+        the only safe one against a seller that may not honor an accepted
+        negotiation when the original quote is booked. The fresh quote must
+        clear the ceiling AND equal the agreed price as integer micros before
+        it may enter the ranked list; otherwise nothing is booked.
+        """
         # ---- Re-quote at the agreed price; booking uses the fresh quote ----
         try:
             deals_client = self._client_for_booking(seller_url)
@@ -2109,6 +2316,8 @@ class MultiSellerOrchestrator:
         quote_seller_map: dict[str, str],
         audience_plan: AudiencePlan | None = None,
         audience_strictness: AudienceStrictness | None = None,
+        agreed_cpms: dict[str, float] | None = None,
+        max_cpm: float | None = None,
     ) -> DealSelection:
         """Select and book optimal deals from ranked quotes.
 
@@ -2117,6 +2326,17 @@ class MultiSellerOrchestrator:
         deals. The commitment is the larger of the quoted cost (CPM x
         impressions / 1000) and the minimum spend; a quote without a price
         or a volume can only be checked on its minimum spend.
+
+        A quote listed in ``agreed_cpms`` was negotiated: after the seller
+        books it, the struck ``final_cpm`` must equal the agreed price as
+        integer micros (and stay at or below ``max_cpm`` when given). A
+        deal that fails that check exists on the seller but is NOT a clean
+        booking: it goes to ``failed_bookings`` as ``booked_price_mismatch``
+        with the agreed and struck prices and the deal id, takes a deal
+        slot, reserves its cost at the struck price (``reserved_spend``;
+        ``over_budget`` is set when that exceeds the remaining budget the
+        agreed commitment had cleared), and is left to the operator to
+        reconcile.
 
         When `audience_plan` and a configured `capability_client` are both
         present, the orchestrator runs the §5.7 layer 1+2 pre-flight before
@@ -2140,6 +2360,10 @@ class MultiSellerOrchestrator:
                 the campaign brief. When omitted, defaults are applied
                 (primary=required, constraints=preferred, extensions=
                 optional, agentic=optional) per proposal §5.7.
+            agreed_cpms: quote_id -> CPM agreed in negotiation, for the
+                quotes whose booking must strike exactly that price.
+            max_cpm: The buyer's ceiling, used with ``agreed_cpms`` to flag
+                a negotiated booking struck above it.
 
         Returns:
             DealSelection with booked deals, failures, and budget info.
@@ -2154,13 +2378,22 @@ class MultiSellerOrchestrator:
         degradation_logs: dict[str, DegradationLog] = {}
         unconfirmed_bookings: list[dict[str, Any]] = []
         pending_approvals: list[dict[str, Any]] = []
+        # Negotiated deals the seller struck at the wrong price. They exist,
+        # so they take a slot, but they are reported, not booked.
+        mispriced_bookings: list[dict[str, Any]] = []
         remaining_budget = budget
         total_spend = 0.0
 
         for nq in ranked_quotes:
-            # A held or unconfirmed booking may still become (or already be)
-            # a deal, so each takes a slot.
-            if len(booked_deals) + len(pending_approvals) + len(unconfirmed_bookings) >= count:
+            # A held, unconfirmed or mispriced booking may still become (or
+            # already be) a deal, so each takes a slot.
+            if (
+                len(booked_deals)
+                + len(pending_approvals)
+                + len(unconfirmed_bookings)
+                + len(mispriced_bookings)
+                >= count
+            ):
                 break
 
             # Cost the deal (CPM x impressions / 1000), not just its minimum
@@ -2247,6 +2480,87 @@ class MultiSellerOrchestrator:
                         seller_id=nq.seller_id,
                         audience_plan=audience_plan,
                     )
+
+                agreed = (agreed_cpms or {}).get(nq.quote_id)
+                mismatch = (
+                    _booked_price_mismatch(agreed, deal, max_cpm) if agreed is not None else None
+                )
+                if mismatch is not None:
+                    # The deal exists at the seller, at a price the buyer did
+                    # not agree to. Not a clean booking: report it with both
+                    # prices and the deal id, reserve its spend and slot, and
+                    # leave reconciliation to the operator.
+                    #
+                    # Reserve what the deal actually costs: the struck CPM x
+                    # the confirmed impressions (falling back to the quoted
+                    # volume), floored at the minimum spend, as every clean
+                    # branch reserves its commitment (buyer-agent#163). The
+                    # agreed commitment was checked above but nothing was
+                    # deducted for it, so this is the quote's only
+                    # reservation and there is nothing to net off. An
+                    # unpriced deal can't be costed: it reserves the
+                    # commitment that was checked.
+                    struck_cost = _deal_cost(
+                        deal.pricing.final_cpm,
+                        deal.terms.impressions or nq.impressions,
+                    )
+                    reserved = (
+                        max(struck_cost, nq.minimum_spend)
+                        if struck_cost is not None
+                        else commitment
+                    )
+                    # The budget check cleared the AGREED commitment, not the
+                    # struck cost, so the deal may have put the line over
+                    # budget. It exists regardless: record it and flag it.
+                    budget_before = remaining_budget
+                    over_budget = reserved > budget_before + _BUDGET_EPSILON
+                    remaining_budget -= reserved
+                    entry = {
+                        "quote_id": nq.quote_id,
+                        "seller_id": nq.seller_id,
+                        "seller_url": seller_url,
+                        "deal_id": deal.deal_id,
+                        "error_code": "booked_price_mismatch",
+                        "agreed_cpm": agreed,
+                        "struck_cpm": deal.pricing.final_cpm,
+                        "max_cpm": max_cpm,
+                        "reserved_spend": reserved,
+                        "over_budget": over_budget,
+                        "error": mismatch,
+                    }
+                    if deg_log:
+                        degradation_logs[nq.quote_id] = deg_log
+                    mispriced_bookings.append(entry)
+                    failed_bookings.append(entry)
+                    logger.warning(
+                        "Deal %s from seller %s (quote %s) was struck at %s CPM, not the "
+                        "negotiated %.2f: flagged as booked_price_mismatch, not counted as "
+                        "booked; reserved %.2f (its cost at the struck price); the deal "
+                        "exists and needs reconciliation",
+                        deal.deal_id,
+                        nq.seller_id,
+                        nq.quote_id,
+                        f"{deal.pricing.final_cpm:.2f}"
+                        if deal.pricing.final_cpm is not None
+                        else "an unpriced",
+                        agreed,
+                        reserved,
+                    )
+                    if over_budget:
+                        logger.warning(
+                            "Deal %s (quote %s) costs %.2f at the struck price, over the "
+                            "%.2f remaining budget that cleared its agreed commitment of "
+                            "%.2f; the deal exists, the line is over budget and the "
+                            "remaining budget is now %.2f",
+                            deal.deal_id,
+                            nq.quote_id,
+                            reserved,
+                            budget_before,
+                            commitment,
+                            remaining_budget,
+                        )
+                    continue
+
                 booked_deals.append(deal)
                 if deg_log:
                     degradation_logs[nq.quote_id] = deg_log
@@ -3002,9 +3316,9 @@ class MultiSellerOrchestrator:
         )
 
         # Stage 3.5: Negotiate above-ceiling quotes within the band
-        # Successful negotiations yield fresh quotes at the
-        # agreed price, which join the pool and are re-ranked; the
-        # original above-ceiling quotes stay filtered out.
+        # Successful negotiations yield bookable quotes at the agreed
+        # price, which join the pool and are re-ranked; above-ceiling
+        # quotes that did not negotiate down stay filtered out.
         negotiations: list[dict[str, Any]] = []
         if self._negotiation_config.enabled and inventory_requirements.max_cpm is not None:
             negotiated_results, negotiations = await self.negotiate_above_ceiling(
@@ -3013,7 +3327,7 @@ class MultiSellerOrchestrator:
                 max_cpm=inventory_requirements.max_cpm,
             )
             if negotiated_results:
-                quote_results = list(quote_results) + negotiated_results
+                quote_results = _merge_negotiated_results(quote_results, negotiated_results)
                 ranked = await self.evaluate_and_rank(
                     quote_results,
                     max_cpm=inventory_requirements.max_cpm,
@@ -3044,7 +3358,9 @@ class MultiSellerOrchestrator:
         # and report it so the caller can ask for re-approval.
         bookable, substitutions = self._hold_back_substitutes(ranked, quote_results, deal_params)
 
-        # Stage 4: Select and book
+        # Stage 4: Select and book. A negotiated quote (the original, re-priced,
+        # or the fresh re-quote) must be struck at the agreed price; the seller's
+        # answer is checked against it after booking.
         selection = await self.select_and_book(
             ranked_quotes=bookable,
             budget=budget,
@@ -3052,6 +3368,8 @@ class MultiSellerOrchestrator:
             quote_seller_map=quote_seller_map,
             audience_plan=deal_params.audience_plan,
             audience_strictness=inventory_requirements.audience_strictness,
+            agreed_cpms=_agreed_cpms_by_quote(negotiations),
+            max_cpm=inventory_requirements.max_cpm,
         )
         if substitutions:
             selection.failed_bookings.extend(substitutions)

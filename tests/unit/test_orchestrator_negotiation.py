@@ -13,18 +13,33 @@ seller's negotiation surface before discarding the quote:
 - evaluate the seller's counters, accept the FIRST offer <= ceiling,
 - walk after a bounded number of rounds or when the seller's best price
   stays above the ceiling,
-- on agreement, re-quote at the agreed price (``target_cpm``) and book
-  the fresh quote -- never the original above-ceiling one.
+- on agreement, book at the agreed price. Default (re-quote mode,
+  ``NegotiationConfig.requote_after_agreement=True``): re-quote at the
+  agreed price (``target_cpm``) and book the fresh quote, refusing to book
+  unless it equals the agreed price. Book-original mode (False): book the
+  ORIGINAL quote and rely on the seller striking the agreed price
+  (seller-agent ``deal_service.book_deal``); locally the quote is
+  re-priced to the agreed CPM so ranking and budget see that price, and
+  no second quote request is made. Re-quote stays the default until the
+  seller indexes accepted proposals by quote: today an outright accept
+  of the buyer's opening offer is not indexed, so booking the original
+  quote strikes the QUOTED price.
+- after booking a negotiated quote, the struck ``final_cpm`` must equal
+  the agreed price; otherwise the deal is reported as
+  ``booked_price_mismatch`` (it exists on the seller) and never counted
+  as a clean booking.
 
 Money invariants under test: the buyer never offers above its ceiling,
 never accepts above its ceiling, and never books above its ceiling --
-even if the post-negotiation re-quote comes back high.
+in re-quote mode, even if the post-negotiation re-quote comes back high;
+in book-original mode, a seller that strikes the wrong price is flagged.
 
 Historic example from run #11 (AVAILS_GAP_STORY 7.4): Premium Display
 base $15 vs a $12 ceiling with floor $10 -- bookable, but the buyer
 walked. These tests use those numbers.
 """
 
+import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -46,6 +61,7 @@ from ad_buyer.orchestration.multi_seller import (
     InventoryRequirements,
     MultiSellerOrchestrator,
     NegotiationConfig,
+    _booked_price_mismatch,
 )
 from ad_buyer.registry.models import AgentCapability, AgentCard, TrustLevel
 
@@ -56,6 +72,10 @@ from ad_buyer.registry.models import AgentCapability, AgentCard, TrustLevel
 SELLER_URL = "http://seller-a.example.com"
 CEILING = 12.0
 TARGET = 10.0
+
+# Book-original mode: book the negotiated quote's ORIGINAL id and rely on the
+# seller striking the agreed price. Not the default (see NegotiationConfig).
+BOOK_ORIGINAL = NegotiationConfig(requote_after_agreement=False)
 
 
 def _seller_card(agent_id: str = "seller-a", url: str = SELLER_URL) -> AgentCard:
@@ -103,7 +123,10 @@ def _deal(*, deal_id: str = "deal-001", quote_id: str = "q-neg", final_cpm: floa
         pricing=PricingInfo(base_cpm=15.0, final_cpm=final_cpm),
         terms=TermsInfo(impressions=500_000, guaranteed=False),
         buyer_tier="agency",
-        openrtb_params=OpenRTBParams(id=deal_id, bidfloor=final_cpm, bidfloorcur="USD"),
+        # An unpriced deal (final_cpm None) has no bidfloor to publish.
+        openrtb_params=OpenRTBParams(id=deal_id, bidfloor=final_cpm, bidfloorcur="USD")
+        if final_cpm is not None
+        else None,
     )
 
 
@@ -236,6 +259,17 @@ class TestNegotiationConfig:
         assert cfg.enabled is True
         assert cfg.band == 1.25
         assert cfg.max_rounds == 3
+        # Re-quote until the seller indexes accepted proposals by quote.
+        assert cfg.requote_after_agreement is True
+
+    def test_from_settings_threads_requote_mode(self):
+        from ad_buyer.config.settings import Settings
+
+        original = NegotiationConfig.from_settings(
+            Settings(negotiation_requote_after_agreement=False)
+        )
+        assert original.requote_after_agreement is False
+        assert NegotiationConfig.from_settings(Settings()).requote_after_agreement is True
 
 
 # ---------------------------------------------------------------------------
@@ -255,15 +289,13 @@ class TestNegotiateThenBook:
         """$15 quote vs $12 ceiling: seller concedes to $11.50; buyer books it.
 
         Round 1 is the proposal counter ($13, above ceiling); round 2 the
-        seller counters $11.50 <= ceiling; the buyer accepts, re-quotes at
-        the agreed price, and books the FRESH quote.
+        seller counters $11.50 <= ceiling; the buyer accepts and, in
+        book-original mode, books the ORIGINAL quote, which the seller
+        strikes at the agreed price.
         """
         client = mock_deals_client_factory(SELLER_URL)
-        client.request_quote.side_effect = [
-            _quote(quote_id="q-high", final_cpm=15.0),
-            _quote(quote_id="q-neg", final_cpm=11.5),
-        ]
-        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.5)
+        client.request_quote.return_value = _quote(quote_id="q-high", final_cpm=15.0)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=11.5)
         mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
 
         orch = _orchestrator(
@@ -271,6 +303,7 @@ class TestNegotiateThenBook:
             mock_deals_client_factory,
             mock_event_bus,
             mock_negotiation_client,
+            config=BOOK_ORIGINAL,
         )
         result = await orch.orchestrate(
             inventory_requirements=_requirements(),
@@ -284,17 +317,15 @@ class TestNegotiateThenBook:
         assert deal.pricing.final_cpm == 11.5
         assert deal.pricing.final_cpm <= CEILING
 
-        # The booking used the fresh (negotiated) quote, not the original.
+        # The booking used the ORIGINAL quote id; no second quote was requested.
         booking_request = client.book_deal.call_args.args[0]
-        assert booking_request.quote_id == "q-neg"
+        assert booking_request.quote_id == "q-high"
+        assert client.request_quote.await_count == 1
 
-        # The re-quote carried the agreed price as target_cpm.
-        requote = client.request_quote.call_args_list[1].args[0]
-        assert requote.target_cpm == 11.5
-
-        # The negotiation opened at the buyer's target.
+        # The negotiation opened at the buyer's target, naming the quote.
         proposal_kwargs = mock_negotiation_client.submit_proposal.call_args.kwargs
         assert proposal_kwargs["price"] == TARGET
+        assert proposal_kwargs["quote_id"] == "q-high"
 
         # Acceptance was signalled to the seller.
         mock_negotiation_client.accept.assert_awaited()
@@ -319,14 +350,128 @@ class TestNegotiateThenBook:
         cannot continue a fresh negotiation -- see contract gap notes).
         """
         client = mock_deals_client_factory(SELLER_URL)
-        client.request_quote.side_effect = [
-            _quote(quote_id="q-high", final_cpm=15.0),
-            _quote(quote_id="q-neg", final_cpm=11.0),
-        ]
-        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.0)
+        client.request_quote.return_value = _quote(quote_id="q-high", final_cpm=15.0)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=11.0)
         mock_negotiation_client.submit_proposal.return_value = _proposal_response(
             proposed_price=11.0
         )
+
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+            config=BOOK_ORIGINAL,
+        )
+        result = await orch.orchestrate(
+            inventory_requirements=_requirements(),
+            deal_params=_deal_params(),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        assert len(result.selection.booked_deals) == 1
+        assert result.selection.booked_deals[0].pricing.final_cpm == 11.0
+        assert client.book_deal.call_args.args[0].quote_id == "q-high"
+        # No message-surface rounds were needed.
+        mock_negotiation_client.counter_offer.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_rate_card_seller_books_the_original_quote_at_the_agreed_price(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """A seller that prices from its rate card and ignores ``target_cpm``.
+
+        Seller-agent #91 makes every quote come back at the tier price no
+        matter what target the buyer sends, so a re-quote at the agreed price
+        can never equal it. In book-original mode the buyer books the
+        ORIGINAL quote id and does not ask for a second quote; a seller that
+        indexed the accepted negotiation strikes the agreed price.
+        """
+        client = mock_deals_client_factory(SELLER_URL)
+        quote_targets: list[float | None] = []
+
+        async def rate_card_quote(request):
+            # Tier price regardless of target_cpm.
+            quote_targets.append(request.target_cpm)
+            return _quote(quote_id="q-high", final_cpm=15.0)
+
+        async def book_at_agreed_price(request):
+            # Mirrors seller deal_service.book_deal: the agreed price is struck
+            # only on the quote the negotiation was about.
+            assert request.quote_id == "q-high", f"booked {request.quote_id}, not q-high"
+            return _deal(quote_id="q-high", final_cpm=11.5)
+
+        client.request_quote.side_effect = rate_card_quote
+        client.book_deal.side_effect = book_at_agreed_price
+        mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
+
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+            config=BOOK_ORIGINAL,
+        )
+        result = await orch.orchestrate(
+            inventory_requirements=_requirements(),
+            deal_params=_deal_params(),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        assert len(result.selection.booked_deals) == 1
+        deal = result.selection.booked_deals[0]
+        assert deal.quote_id == "q-high"
+        assert deal.pricing.final_cpm == 11.5
+        assert client.book_deal.call_args.args[0].quote_id == "q-high"
+
+        # Exactly one quote request (the RFQ at the buyer's target); no re-quote.
+        assert client.request_quote.await_count == 1
+        assert quote_targets == [TARGET]
+
+        # Ranking, the ceiling filter and budget accounting saw the agreed
+        # price, and the pool carries one entry for the quote, re-priced.
+        ranked = {nq.quote_id: nq for nq in result.ranked_quotes}
+        assert ranked["q-high"].raw_cpm == 11.5
+        assert ranked["q-high"].effective_cpm <= CEILING
+        pool = [qr for qr in result.quote_results if qr.quote and qr.quote.quote_id == "q-high"]
+        assert len(pool) == 1
+        assert pool[0].quote.pricing.final_cpm == 11.5
+
+        record = result.negotiations[0]
+        assert record["outcome"] == "accepted"
+        assert record["agreed_cpm"] == 11.5
+        assert record["quote_cpm"] == 15.0
+        assert record["requoted_quote_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_rate_card_seller_in_requote_mode_refuses_rather_than_overpays(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Default (re-quote) mode against a seller-agent #91 seller.
+
+        The re-quote at the agreed $11.50 comes back at the $15 tier price,
+        so the buyer refuses to book: no deal, no overpayment. The ceiling
+        guard reports first here (15 > 12); a tier price under the ceiling
+        but off the agreed price is refused by the equality guard instead
+        (``requote_price_mismatch``, test_negotiation_quote_correlation.py).
+        Either way this is the safe failure that keeps re-quote the default
+        until the seller indexes accepted proposals by quote.
+        """
+        client = mock_deals_client_factory(SELLER_URL)
+        client.request_quote.side_effect = lambda request: _quote(
+            quote_id="q-high" if request.target_cpm == TARGET else "q-requote", final_cpm=15.0
+        )
+        mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
 
         orch = _orchestrator(
             mock_registry_client,
@@ -341,10 +486,15 @@ class TestNegotiateThenBook:
             max_deals=1,
         )
 
-        assert len(result.selection.booked_deals) == 1
-        assert result.selection.booked_deals[0].pricing.final_cpm == 11.0
-        # No message-surface rounds were needed.
-        mock_negotiation_client.counter_offer.assert_not_awaited()
+        assert result.selection.booked_deals == []
+        assert result.selection.failed_bookings == []
+        client.book_deal.assert_not_awaited()
+        assert client.request_quote.await_count == 2
+        assert client.request_quote.call_args_list[1].args[0].target_cpm == 11.5
+        record = result.negotiations[0]
+        assert record["agreed_cpm"] == 11.5
+        assert record["outcome"] == "requote_above_ceiling"
+        assert record["requoted_quote_id"] is None
 
     @pytest.mark.asyncio
     async def test_negotiation_events_emitted(
@@ -356,11 +506,8 @@ class TestNegotiateThenBook:
     ):
         """Negotiation emits started/round/concluded in the event-bus idiom."""
         client = mock_deals_client_factory(SELLER_URL)
-        client.request_quote.side_effect = [
-            _quote(quote_id="q-high", final_cpm=15.0),
-            _quote(quote_id="q-neg", final_cpm=11.5),
-        ]
-        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.5)
+        client.request_quote.return_value = _quote(quote_id="q-high", final_cpm=15.0)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=11.5)
         mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
 
         orch = _orchestrator(
@@ -718,7 +865,7 @@ class TestMoneyInvariants:
         mock_event_bus,
         mock_negotiation_client,
     ):
-        """Agreement at $11.50 but the re-quote returns $13: refuse to book."""
+        """Re-quote mode: agreed $11.50, re-quote returns $13: refuse."""
         client = mock_deals_client_factory(SELLER_URL)
         client.request_quote.side_effect = [
             _quote(quote_id="q-high", final_cpm=15.0),
@@ -731,6 +878,7 @@ class TestMoneyInvariants:
             mock_deals_client_factory,
             mock_event_bus,
             mock_negotiation_client,
+            config=NegotiationConfig(requote_after_agreement=True),
         )
         result = await orch.orchestrate(
             inventory_requirements=_requirements(),
@@ -898,3 +1046,589 @@ class TestNegotiationSendsSellerKey:
 
         assert len(result.selection.booked_deals) == 1
         spy.assert_called_once_with(SELLER_URL)
+
+
+# ---------------------------------------------------------------------------
+# Re-quote mode (the default): the fresh quote at the agreed price is booked
+# ---------------------------------------------------------------------------
+
+
+class TestRequoteMode:
+    @pytest.mark.asyncio
+    async def test_requotes_at_the_agreed_price_and_books_the_fresh_quote(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """``requote_after_agreement=True`` (default): re-quote at $11.50, book the FRESH quote."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.request_quote.side_effect = [
+            _quote(quote_id="q-high", final_cpm=15.0),
+            _quote(quote_id="q-neg", final_cpm=11.5),
+        ]
+        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.5)
+        mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
+
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+            config=NegotiationConfig(requote_after_agreement=True),
+        )
+        result = await orch.orchestrate(
+            inventory_requirements=_requirements(),
+            deal_params=_deal_params(),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        assert len(result.selection.booked_deals) == 1
+        assert result.selection.booked_deals[0].pricing.final_cpm == 11.5
+
+        # The booking used the fresh (negotiated) quote, not the original.
+        assert client.book_deal.call_args.args[0].quote_id == "q-neg"
+
+        # The re-quote carried the agreed price as target_cpm.
+        requote = client.request_quote.call_args_list[1].args[0]
+        assert requote.target_cpm == 11.5
+
+        assert result.negotiations[0]["outcome"] == "accepted"
+        assert result.negotiations[0]["requoted_quote_id"] == "q-neg"
+
+
+# ---------------------------------------------------------------------------
+# Post-booking guard: a negotiated deal must be struck at the agreed price
+# ---------------------------------------------------------------------------
+
+
+class TestBookedPriceGuard:
+    """Siraj's live finding on #174: seller ``main`` indexes an accepted
+    negotiation by quote only when it went through a counter-offer. When the
+    seller accepts the buyer's opening proposal outright, booking the original
+    quote strikes the QUOTED price, and the buyer used to record that as a
+    clean booking. The deal exists, so it cannot be dropped: it is reported as
+    ``booked_price_mismatch`` with both prices and the deal id, and never
+    counted in ``booked_deals``.
+    """
+
+    @pytest.mark.asyncio
+    async def test_outright_accept_not_indexed_is_flagged_not_booked(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Book-original mode, seller accepts the opening $10 outright, then
+        strikes the quoted $15 at booking: flagged, not booked."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.request_quote.return_value = _quote(quote_id="q-high", final_cpm=15.0)
+        # The seller never indexed the negotiation, so the booking strikes
+        # the quoted price.
+        client.book_deal.return_value = _deal(
+            deal_id="deal-live", quote_id="q-high", final_cpm=15.0
+        )
+        mock_negotiation_client.submit_proposal.return_value = _proposal_response(
+            recommendation="accept", status="accepted", proposed_price=None
+        )
+
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+            config=BOOK_ORIGINAL,
+        )
+        result = await orch.orchestrate(
+            inventory_requirements=_requirements(),
+            deal_params=_deal_params(),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        # The negotiation itself succeeded...
+        assert result.negotiations[0]["outcome"] == "accepted"
+        assert result.negotiations[0]["agreed_cpm"] == TARGET
+        # ...and the original quote was booked...
+        assert client.book_deal.call_args.args[0].quote_id == "q-high"
+        # ...but at the wrong price, so it is NOT a clean booking.
+        assert result.selection.booked_deals == []
+        assert len(result.selection.failed_bookings) == 1
+        entry = result.selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["quote_id"] == "q-high"
+        assert entry["deal_id"] == "deal-live"
+        assert entry["agreed_cpm"] == TARGET
+        assert entry["struck_cpm"] == 15.0
+        assert entry["max_cpm"] == CEILING
+        assert "15.00" in entry["error"] and "10.00" in entry["error"]
+        # No DEAL_BOOKED event for a deal at a price nobody agreed to.
+        assert EventType.DEAL_BOOKED not in _published_event_types(mock_event_bus)
+
+    @pytest.mark.asyncio
+    async def test_indexing_seller_books_cleanly(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Book-original mode, seller strikes the agreed price: a clean booking."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.request_quote.return_value = _quote(quote_id="q-high", final_cpm=15.0)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=11.5)
+        mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
+
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+            config=BOOK_ORIGINAL,
+        )
+        result = await orch.orchestrate(
+            inventory_requirements=_requirements(),
+            deal_params=_deal_params(),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        assert len(result.selection.booked_deals) == 1
+        assert result.selection.booked_deals[0].pricing.final_cpm == 11.5
+        assert result.selection.failed_bookings == []
+        assert EventType.DEAL_BOOKED in _published_event_types(mock_event_bus)
+
+    @pytest.mark.asyncio
+    async def test_unpriced_booking_of_a_negotiated_quote_is_flagged(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Fail closed: a deal with no ``final_cpm`` cannot be at the agreed price."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.request_quote.return_value = _quote(quote_id="q-high", final_cpm=15.0)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=None)
+        mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
+
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+            config=BOOK_ORIGINAL,
+        )
+        result = await orch.orchestrate(
+            inventory_requirements=_requirements(),
+            deal_params=_deal_params(),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        assert result.selection.booked_deals == []
+        entry = result.selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["struck_cpm"] is None
+        assert entry["agreed_cpm"] == 11.5
+
+    @pytest.mark.asyncio
+    async def test_requote_mode_mismatch_after_booking_is_flagged_too(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Default mode: the fresh quote equalled $11.50, but the seller struck
+        $11.90 at booking. Under the ceiling, so only the guard catches it."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.request_quote.side_effect = [
+            _quote(quote_id="q-high", final_cpm=15.0),
+            _quote(quote_id="q-neg", final_cpm=11.5),
+        ]
+        client.book_deal.return_value = _deal(quote_id="q-neg", final_cpm=11.9)
+        mock_negotiation_client.counter_offer.return_value = _round(2, TARGET, 11.5)
+
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+        result = await orch.orchestrate(
+            inventory_requirements=_requirements(),
+            deal_params=_deal_params(),
+            budget=100_000.0,
+            max_deals=1,
+        )
+
+        assert 11.9 <= CEILING
+        assert result.selection.booked_deals == []
+        entry = result.selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["quote_id"] == "q-neg"
+        assert entry["agreed_cpm"] == 11.5
+        assert entry["struck_cpm"] == 11.9
+
+    @pytest.mark.asyncio
+    async def test_flagged_deal_takes_the_slot(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """The mispriced deal exists, so no other quote is booked in its place."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=15.0)
+        normalizer = QuoteNormalizer()
+        ranked = [
+            normalizer.normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD"),
+            normalizer.normalize_quote(_quote(quote_id="q-other", final_cpm=11.8), "PD"),
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+            config=BOOK_ORIGINAL,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=100_000.0,
+            count=1,
+            quote_seller_map={"q-high": SELLER_URL, "q-other": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        assert selection.booked_deals == []
+        assert [e["error_code"] for e in selection.failed_bookings] == ["booked_price_mismatch"]
+        assert client.book_deal.await_count == 1
+        assert client.book_deal.call_args.args[0].quote_id == "q-high"
+
+    @pytest.mark.asyncio
+    async def test_non_negotiated_quotes_are_not_checked(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Only negotiated quotes carry an agreed price; the rest book as before."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-plain", final_cpm=None)
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-plain", final_cpm=11.0), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=100_000.0,
+            count=1,
+            quote_seller_map={"q-plain": SELLER_URL},
+            agreed_cpms={},
+            max_cpm=CEILING,
+        )
+
+        assert len(selection.booked_deals) == 1
+        assert selection.failed_bookings == []
+
+    # -- Budget reservation for a mispriced deal (round 3, after #163) ------
+    #
+    # The deal exists at the struck price, so that is what the budget has
+    # committed: struck CPM x impressions / 1000 (500k impressions here), not
+    # the agreed price's commitment and not the minimum spend. Siraj's live
+    # run on the merged tree: a $3,400 deal struck at $6.80 reserved $0, and
+    # a second seller then booked $3,000 against the same $4,000 budget.
+
+    @pytest.mark.asyncio
+    async def test_mismatch_reserves_the_struck_cost_not_the_agreed(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=15.0)
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=100_000.0,
+            count=1,
+            quote_seller_map={"q-high": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        entry = selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        # 15.00 x 500,000 / 1000 = 7,500 (struck), not 5,750 (agreed), not 0.
+        assert entry["reserved_spend"] == 7_500.0
+        assert entry["over_budget"] is False
+        assert selection.remaining_budget == pytest.approx(100_000.0 - 7_500.0)
+        # Not a clean booking, so not spend either.
+        assert selection.total_spend == 0.0
+        assert selection.booked_deals == []
+
+    @pytest.mark.asyncio
+    async def test_mismatch_over_remaining_budget_is_flagged_and_still_recorded(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+        caplog,
+    ):
+        """The agreed commitment ($5,750) cleared a $6,000 budget; the seller
+        struck $15, so the deal costs $7,500. It exists: record it, reserve
+        it, flag the overrun and say so at WARNING."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(
+            deal_id="deal-over", quote_id="q-high", final_cpm=15.0
+        )
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        with caplog.at_level(logging.WARNING, logger="ad_buyer.orchestration.multi_seller"):
+            selection = await orch.select_and_book(
+                ranked_quotes=ranked,
+                budget=6_000.0,
+                count=1,
+                quote_seller_map={"q-high": SELLER_URL},
+                agreed_cpms={"q-high": 11.5},
+                max_cpm=CEILING,
+            )
+
+        assert client.book_deal.await_count == 1
+        assert len(selection.failed_bookings) == 1
+        entry = selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["deal_id"] == "deal-over"
+        assert entry["reserved_spend"] == 7_500.0
+        assert entry["over_budget"] is True
+        assert selection.remaining_budget == pytest.approx(6_000.0 - 7_500.0)
+        over_budget_warnings = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.WARNING and "over budget" in r.getMessage()
+        ]
+        assert len(over_budget_warnings) == 1
+        assert "deal-over" in over_budget_warnings[0].getMessage()
+        assert "7500.00" in over_budget_warnings[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_second_quote_in_the_same_call_sees_the_reduced_budget(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Siraj's $6,400-against-$4,000 run, in miniature: a $10,000 budget,
+        two slots, a mispriced $7,500 deal first. The $5,900 second quote
+        must be refused on the $2,500 that is left, not booked."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=15.0)
+        normalizer = QuoteNormalizer()
+        ranked = [
+            normalizer.normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD"),
+            normalizer.normalize_quote(_quote(quote_id="q-other", final_cpm=11.8), "PD"),
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=10_000.0,
+            count=2,
+            quote_seller_map={"q-high": SELLER_URL, "q-other": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        assert selection.booked_deals == []
+        assert [e["error_code"] for e in selection.failed_bookings] == [
+            "booked_price_mismatch",
+            "budget_exceeded",
+        ]
+        assert selection.failed_bookings[1]["quote_id"] == "q-other"
+        assert "5,900.00" in selection.failed_bookings[1]["error"]
+        assert "2,500.00" in selection.failed_bookings[1]["error"]
+        # Only the mispriced deal reached the seller.
+        assert client.book_deal.await_count == 1
+        assert selection.remaining_budget == pytest.approx(2_500.0)
+
+    @pytest.mark.asyncio
+    async def test_mismatch_is_reserved_once_not_agreed_plus_struck(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """The agreed commitment is checked before booking but never deducted,
+        so the struck cost is the quote's only reservation: the budget drops
+        by exactly ``reserved_spend``, not by agreed + struck."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=15.0)
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        budget = 20_000.0
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=budget,
+            count=1,
+            quote_seller_map={"q-high": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        entry = selection.failed_bookings[0]
+        assert budget - selection.remaining_budget == pytest.approx(entry["reserved_spend"])
+        assert entry["reserved_spend"] == 7_500.0
+        assert selection.remaining_budget != pytest.approx(budget - 5_750.0 - 7_500.0)
+
+    @pytest.mark.asyncio
+    async def test_unpriced_mismatch_reserves_the_commitment_that_was_checked(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """An unpriced deal can't be costed at a struck price; reserve the
+        agreed commitment ($5,750) rather than nothing."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=None)
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=100_000.0,
+            count=1,
+            quote_seller_map={"q-high": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        entry = selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["struck_cpm"] is None
+        assert entry["reserved_spend"] == 5_750.0
+        assert entry["over_budget"] is False
+        assert selection.remaining_budget == pytest.approx(100_000.0 - 5_750.0)
+
+    @pytest.mark.asyncio
+    async def test_struck_below_the_agreed_price_is_flagged_and_reserves_the_struck_cost(
+        self,
+        mock_registry_client,
+        mock_deals_client_factory,
+        mock_event_bus,
+        mock_negotiation_client,
+    ):
+        """Both directions are a mismatch (Siraj's surviving ``!=`` -> ``>``
+        mutant): a deal struck at $11.00 against $11.50 agreed is flagged,
+        and reserves its own $5,500, not the agreed $5,750."""
+        client = mock_deals_client_factory(SELLER_URL)
+        client.book_deal.return_value = _deal(quote_id="q-high", final_cpm=11.0)
+        ranked = [
+            QuoteNormalizer().normalize_quote(_quote(quote_id="q-high", final_cpm=11.5), "PD")
+        ]
+        orch = _orchestrator(
+            mock_registry_client,
+            mock_deals_client_factory,
+            mock_event_bus,
+            mock_negotiation_client,
+        )
+
+        selection = await orch.select_and_book(
+            ranked_quotes=ranked,
+            budget=100_000.0,
+            count=1,
+            quote_seller_map={"q-high": SELLER_URL},
+            agreed_cpms={"q-high": 11.5},
+            max_cpm=CEILING,
+        )
+
+        assert selection.booked_deals == []
+        entry = selection.failed_bookings[0]
+        assert entry["error_code"] == "booked_price_mismatch"
+        assert entry["struck_cpm"] == 11.0
+        assert entry["reserved_spend"] == 5_500.0
+        assert selection.remaining_budget == pytest.approx(100_000.0 - 5_500.0)
+
+
+class TestBookedPriceMismatchHelper:
+    """The comparison is on integer micros, like the re-quote equality guard."""
+
+    def test_exact_agreed_price_is_not_a_mismatch(self):
+        assert _booked_price_mismatch(11.5, _deal(final_cpm=11.5), CEILING) is None
+
+    def test_ragged_price_round_tripped_through_micros_matches(self):
+        # 34/3 = 11.333333333333334 -> 11_333_333 micros -> 11.333333 on the wire.
+        assert _booked_price_mismatch(34 / 3, _deal(final_cpm=11.333333), CEILING) is None
+
+    def test_one_micro_is_a_mismatch(self):
+        reason = _booked_price_mismatch(34 / 3, _deal(final_cpm=11.333334), CEILING)
+        assert reason is not None and "needs reconciliation" in reason
+
+    def test_unpriced_deal_is_a_mismatch(self):
+        reason = _booked_price_mismatch(11.5, _deal(final_cpm=None), CEILING)
+        assert reason is not None and "unpriced" in reason
+
+    def test_struck_above_ceiling_is_a_mismatch_even_when_agreed(self):
+        # Defensive: unreachable while the walk guard keeps agreed <= ceiling.
+        reason = _booked_price_mismatch(13.0, _deal(final_cpm=13.0), CEILING)
+        assert reason is not None and "ceiling" in reason
+
+    def test_no_ceiling_given_checks_equality_only(self):
+        assert _booked_price_mismatch(13.0, _deal(final_cpm=13.0), None) is None

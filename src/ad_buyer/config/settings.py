@@ -155,6 +155,19 @@ class Settings(BaseSettings):
     # 720 s = the measured flow plus ~11% headroom, finite by design.
     # Override via NEGOTIATION_TIMEOUT_SECONDS.
     negotiation_timeout_seconds: float = 720.0
+    # How an accepted negotiation is booked. Default ON (re-quote): request a
+    # fresh quote at the agreed price and book that, refusing to book unless
+    # it equals the agreed price. Set NEGOTIATION_REQUOTE_AFTER_AGREEMENT=false
+    # to book the ORIGINAL quote id and rely on the seller striking the agreed
+    # price (seller-agent deal_service.book_deal, seller #96). Keep ON until
+    # the seller indexes accepted proposals by quote: seller main only indexes
+    # negotiations that went through a counter-offer, so an outright accept of
+    # the buyer's opening offer books the original quote at the QUOTED price
+    # (fixed by seller-agent #199, which indexes an outright accept when the
+    # opening proposal names the quote; the buyer sends quote_id). Re-quote
+    # cannot work against a seller that ignores target_cpm (seller #91), but
+    # it then refuses to book (requote_price_mismatch) rather than overpaying.
+    negotiation_requote_after_agreement: bool = True
 
     # Cross-seller product resolution. Research reads one
     # catalog, but discovery may return OTHER sellers whose catalogs use
