@@ -81,9 +81,11 @@ class MetaAdsClient:
         self,
         name: str,
         objective: str,
-        daily_budget_cents: int,
     ) -> dict[str, Any]:
-        """Create a campaign in PAUSED state. Returns dict with 'id' key."""
+        """Create a campaign in PAUSED state. Returns dict with 'id' key.
+
+        The campaign has no budget of its own; create_adset() sets it.
+        """
         api = self._api()
         campaign_id = self._wrap(
             api.create_campaign,
@@ -124,10 +126,10 @@ class MetaAdsClient:
         name: str,
         optimization_goal: str,
         billing_event: str,
-        bid_amount_cents: int,
+        daily_budget_cents: int,
         targeting_countries: list[str],
     ) -> dict[str, Any]:
-        """Create an ad set under a campaign in PAUSED state."""
+        """Create an ad set under a campaign in PAUSED state, with no bid cap."""
         api = self._api()
         targeting = {
             "age_min": 18,
@@ -139,7 +141,7 @@ class MetaAdsClient:
             api.create_ad_set,
             name=name,
             campaign_id=campaign_id,
-            daily_budget=bid_amount_cents,
+            daily_budget=daily_budget_cents,
             targeting=targeting,
             optimization_goal=optimization_goal,
             billing_event=billing_event,

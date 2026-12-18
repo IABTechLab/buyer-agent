@@ -8,7 +8,7 @@ import logging
 import re
 import sqlite3
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from crewai.flow.flow import Flow, and_, listen, start
@@ -218,6 +218,21 @@ def _make_catalog_client(seller_url: str, **kwargs: Any) -> Any:
     from ..clients.opendirect_client import OpenDirectClient
 
     return OpenDirectClient(seller_url, **kwargs)
+
+
+# Used when the brief has no usable flight dates.
+_DEFAULT_FLIGHT_DAYS = 30
+
+
+def _flight_days(brief: dict[str, Any]) -> int:
+    """Days in the brief's flight, counting both the first and the last."""
+    try:
+        start = date.fromisoformat(str(brief.get("start_date")))
+        end = date.fromisoformat(str(brief.get("end_date")))
+    except ValueError:
+        return _DEFAULT_FLIGHT_DAYS
+    days = (end - start).days + 1
+    return days if days > 0 else _DEFAULT_FLIGHT_DAYS
 
 
 def _pick_optimization_goal(requested: str, campaign: dict[str, Any]) -> str:
@@ -1924,8 +1939,7 @@ class DealBookingFlow(Flow[BookingState]):
         )
 
         optimization_goal = "LINK_CLICKS" if rec.channel == "performance" else "REACH"
-        daily_budget_cents = max(int((rec.cost / 30) * 100), 100)
-        bid_amount_cents = max(int((rec.cpm or 5.0) * 100), 1)
+        daily_budget_cents = max(int((rec.cost / _flight_days(brief)) * 100), 100)
         campaign_name = f"{brief.get('name', 'Campaign')} — {rec.product_name}"
         targeting_countries = geo_locations if isinstance(geo_locations, list) else ["US"]
 
@@ -1951,7 +1965,6 @@ class DealBookingFlow(Flow[BookingState]):
         camp = client.create_campaign(
             name=campaign_name,
             objective=meta_obj,
-            daily_budget_cents=daily_budget_cents,
         )
         campaign_id = camp.get("id") or camp.get("campaign_id", "")
         if not campaign_id:
@@ -1962,7 +1975,7 @@ class DealBookingFlow(Flow[BookingState]):
             name=f"{rec.product_name} Ad Set",
             optimization_goal=optimization_goal,
             billing_event="IMPRESSIONS",
-            bid_amount_cents=bid_amount_cents,
+            daily_budget_cents=daily_budget_cents,
             targeting_countries=targeting_countries,
         )
         ad_set_id = adset.get("id") or adset.get("adset_id", "")

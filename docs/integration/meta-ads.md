@@ -89,9 +89,14 @@ On the MCP path (`META_USE_MCP=true`), `ads_create_campaign` and `ads_create_ad_
 !!! note "Creative step"
     Ad creative creation (step 3) requires an uploaded image asset. This step is skipped — campaign and ad set creation is sufficient to confirm booking.
 
-!!! warning "Budget and bidding differ between the Graph API and MCP paths"
-    - `META_USE_MCP=false` (Graph API): the campaign is created without a budget, and the ad set's `daily_budget` is set to the recommendation's CPM in cents (`bid_amount_cents`). No bid cap is set.
-    - `META_USE_MCP=true` (Ads MCP): the campaign uses campaign budget optimization (CBO) with a daily budget of the recommendation's cost / 30, and the ad set has no budget or bid cap, because CBO campaigns reject ad-set bid fields. The ad-set `optimization_goal` is taken from the goals Meta allows for the campaign objective, falling back to Meta's recommended goal.
+Both paths set a daily budget of the recommendation's cost divided by the days in the brief's flight (30 if the brief has no valid dates), with a minimum of $1.00.
+
+!!! warning "Meta is not sent the flight's end date"
+    Campaigns are created paused, with no end date. Once activated they keep spending the daily budget until you pause them or set an end date in Meta Ads Manager.
+
+!!! warning "The budget sits in a different place on the Graph API and MCP paths"
+    - `META_USE_MCP=false` (Graph API): the campaign is created without a budget, and the ad set holds the daily budget. No bid cap is set.
+    - `META_USE_MCP=true` (Ads MCP): the campaign uses campaign budget optimization (CBO) and holds the daily budget, and the ad set has no budget or bid cap, because CBO campaigns reject ad-set bid fields. The ad-set `optimization_goal` is taken from the goals Meta allows for the campaign objective, falling back to Meta's recommended goal.
 
     Switching the flag therefore changes how spend is controlled, not just the transport.
 
