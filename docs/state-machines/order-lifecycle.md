@@ -62,6 +62,9 @@ stateDiagram-v2
     partially_canceled --> delivering : Remaining units deliver
     partially_canceled --> cancelled : Full cancellation
 
+    failed --> booking : Booking retried
+    failed --> booked : Booked on retry
+
     completed --> [*]
     failed --> [*]
     cancelled --> [*]
@@ -81,7 +84,7 @@ The `BuyerDealStatus` enum defines 12 states for the buyer-side deal lifecycle.
 | `booked` | Booking | Booking confirmed by seller |
 | `delivering` | Delivery | Campaign delivery in progress |
 | `completed` | Terminal | Campaign delivery finished successfully |
-| `failed` | Terminal | Unrecoverable error at any active stage |
+| `failed` | Failure | Error at any active stage; a retried approval can still book the deal |
 | `cancelled` | Terminal | Deal cancelled by buyer or seller |
 | `expired` | Terminal | Quote or negotiation timed out |
 | `makegood_pending` | Linear TV | Under-delivery detected, makegood requested |
@@ -101,7 +104,9 @@ quoted -> accepted -> booking -> booked -> delivering -> completed
 
 ### Terminal States
 
-`completed`, `failed`, `cancelled`, and `expired` are terminal --- no transitions leave them.
+`completed`, `cancelled`, and `expired` are terminal --- no transitions leave them.
+
+`failed` ends a deal unless its line is approved again. The retry then moves it to `booked`, or to `booking` when the seller's answer never arrived.
 
 ### Linear TV Extensions
 

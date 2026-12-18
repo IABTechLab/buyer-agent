@@ -609,3 +609,55 @@ class TestConfirmedAfterTimeoutIsRecorded:
         assert row["price"] == 6.8
         assert flow.state.booked_lines[0].seller_id == "seller-1"
         assert orch.orchestrate.call_count == 1  # confirmed, never re-quoted
+
+
+class TestRetryAfterAFailedBooking:
+    """A failed line can be approved again, so its row must be able to leave
+    ``failed`` (#177: it stayed ``failed`` with the seller's booked terms)."""
+
+    @staticmethod
+    def _no_viable_quote(*_args, **_kwargs):
+        return OrchestrationResult(
+            discovered_sellers=[],
+            quote_results=[],
+            ranked_quotes=[],
+            selection=DealSelection(
+                booked_deals=[], failed_bookings=[], total_spend=0.0, remaining_budget=0.0
+            ),
+        )
+
+    def _failed_flow(self, store, failure):
+        flow = _held_flow(store)
+        books = flow._orchestrator.orchestrate.side_effect
+        flow._orchestrator.orchestrate.side_effect = failure
+        assert flow.approve_all()["booked"] == 0
+        assert store.list_deals()[0]["status"] == "failed"
+        return flow, books
+
+    @pytest.mark.parametrize("failure", ["no viable quote", "orchestrator error"])
+    def test_row_is_booked_when_the_retry_books(self, store, failure):
+        flow, books = self._failed_flow(
+            store,
+            self._no_viable_quote if failure == "no viable quote" else RuntimeError("seller down"),
+        )
+        flow._orchestrator.orchestrate.side_effect = books
+        assert flow.approve_all()["booked"] == 1
+
+        [row] = store.list_deals(status="booked")
+        assert (row["seller_deal_id"], row["price"]) == ("SELLER-DEAL-1", 6.8)
+        assert store.list_deals(status="failed") == []
+        steps = [
+            (h["from_status"], h["to_status"]) for h in store.get_status_history("deal", row["id"])
+        ]
+        assert ("awaiting_approval", "failed") in steps
+        assert ("failed", "booked") in steps
+
+    def test_row_is_booking_when_the_retry_gets_no_answer(self, store):
+        flow, _ = self._failed_flow(store, self._no_viable_quote)
+        result = self._no_viable_quote()
+        result.selection.unconfirmed_bookings = [
+            {"quote_id": "qt-1", "seller_url": SELLER_URL, "error": "timeout"}
+        ]
+        flow._orchestrator.orchestrate.side_effect = lambda *_a, **_k: result
+        flow.approve_all()
+        assert store.list_deals()[0]["status"] == "booking"  # the seller may have booked it

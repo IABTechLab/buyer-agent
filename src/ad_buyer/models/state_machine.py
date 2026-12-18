@@ -358,6 +358,9 @@ def _build_deal_rules() -> list[TransitionRule]:
         (S.NEGOTIATING, S.FAILED, "Negotiation failed"),
         (S.BOOKING, S.FAILED, "Booking failed"),
         (S.DELIVERING, S.FAILED, "Delivery failed"),
+        # A failed line can be approved again
+        (S.FAILED, S.BOOKING, "Booking retried"),
+        (S.FAILED, S.BOOKED, "Booked on retry"),
         # Cancellation from non-terminal states
         (S.QUOTED, S.CANCELLED, "Deal cancelled"),
         (S.NEGOTIATING, S.CANCELLED, "Deal cancelled during negotiation"),

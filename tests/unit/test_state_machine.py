@@ -186,6 +186,11 @@ class TestDealStateMachineTransitions:
         with pytest.raises(InvalidTransitionError):
             sm.transition(BuyerDealStatus.DELIVERING)
 
+    def test_failed_deal_can_only_be_booked_again(self):
+        """A retried approval may book a failed deal; nothing else leaves failed."""
+        sm = DealStateMachine("deal-retry", initial_status=BuyerDealStatus.FAILED)
+        assert set(sm.allowed_transitions()) == {BuyerDealStatus.BOOKING, BuyerDealStatus.BOOKED}
+
     def test_allowed_transitions_from_quoted(self):
         """Check the allowed next states from quoted."""
         sm = DealStateMachine("deal-allowed")
