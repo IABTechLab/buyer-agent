@@ -1252,18 +1252,14 @@ def run_campaign_plan(prompt: str, brief: dict[str, Any] | None = None) -> dict[
         and approval_required=True.
     """
     from ad_buyer.clients.opendirect_client import OpenDirectClient
+    from ad_buyer.config.settings import settings as buyer_settings
     from ad_buyer.flows.deal_booking_flow import DealBookingFlow
     from ad_buyer.models.flow_state import BookingState
 
-    # Override buyer settings to use Bedrock instead of Anthropic.
-    bedrock_model = os.environ.get(
-        "DEFAULT_LLM_MODEL",
-        "bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-    )
-    from ad_buyer.config.settings import settings as buyer_settings
-
-    buyer_settings.manager_llm_model = bedrock_model
-    buyer_settings.default_llm_model = bedrock_model
+    # AgentCore deploys with a Bedrock override. Local runs use the configured default.
+    model = os.environ.get("DEFAULT_LLM_MODEL", buyer_settings.default_llm_model)
+    buyer_settings.manager_llm_model = model
+    buyer_settings.default_llm_model = model
 
     # Use pre-extracted brief or parse one from the prompt
     if brief is None:
