@@ -7,7 +7,9 @@ Validates:
 """
 
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 # Mock bedrock_agentcore — only available in AgentCore container.
 _mock_agentcore = MagicMock()
@@ -22,6 +24,32 @@ from ad_buyer.interfaces.agentcore.crew_tools import run_campaign_plan  # noqa: 
 
 class TestRunCampaignPlan:
     """Test the direct flow invocation function."""
+
+    @pytest.mark.parametrize("override", [None, "bedrock/custom-model"])
+    def test_model_selection(self, monkeypatch, override):
+        """Use the configured default unless the runtime sets its own model."""
+        if override is None:
+            monkeypatch.delenv("DEFAULT_LLM_MODEL", raising=False)
+        else:
+            monkeypatch.setenv("DEFAULT_LLM_MODEL", override)
+
+        with (
+            patch(
+                "ad_buyer.config.settings.settings", default_llm_model="configured/model"
+            ) as configured,
+            patch.dict(
+                sys.modules,
+                {
+                    "ad_buyer.clients.opendirect_client": MagicMock(),
+                    "ad_buyer.flows.deal_booking_flow": MagicMock(),
+                    "ad_buyer.models.flow_state": MagicMock(),
+                },
+            ),
+        ):
+            run_campaign_plan("Plan a $50K campaign for next year")
+
+        assert configured.default_llm_model == (override or "configured/model")
+        assert configured.manager_llm_model == configured.default_llm_model
 
     def test_with_pre_extracted_brief(self):
         """Should use the pre-extracted brief."""
