@@ -130,18 +130,44 @@ def _deal_cost(cpm: float | None, impressions: int | None) -> float | None:
     return round(cpm * impressions / 1000.0, 2)
 
 
+def _currency_code(code: Any) -> str:
+    """``code`` trimmed and upper-cased, for comparing currencies."""
+    return str(code).strip().upper()
+
+
 def _warn_if_above_reserved(entry: dict[str, Any], deal: DealResponse, resolved: str) -> None:
     """Log a late booking that costs more than ``entry`` reserved for it.
 
     The seller can confirm a higher CPM or volume than was quoted. The deal
     is booked either way; this only makes the overspend visible.
+
+    ``reserved_spend`` is in ``reserved_currency``, the quote's currency. A
+    deal confirmed in another currency is logged as a mismatch instead: its
+    amount can't be compared with the reservation. Entries without
+    ``reserved_currency`` (saved before it was recorded) compare amounts.
     """
+    kind = "Held booking" if resolved == "approved" else "Unconfirmed booking"
     reserved = float(entry.get("reserved_spend") or 0.0)
+    reserved_currency = entry.get("reserved_currency")
+    deal_currency = deal.pricing.currency
+    if reserved_currency and _currency_code(deal_currency) != _currency_code(reserved_currency):
+        logger.warning(
+            "%s of quote %s was %s as deal %s in %s, but the buyer reserved %.2f %s for "
+            "it; amounts in different currencies are not compared",
+            kind,
+            entry["quote_id"],
+            resolved,
+            deal.deal_id,
+            deal_currency,
+            reserved,
+            reserved_currency,
+        )
+        return
     booked_cost = _deal_cost(deal.pricing.final_cpm, deal.terms.impressions)
     if booked_cost is not None and booked_cost > reserved + _BUDGET_EPSILON:
         logger.warning(
             "%s of quote %s was %s as deal %s costing %.2f, above the %.2f reserved for it",
-            "Held booking" if resolved == "approved" else "Unconfirmed booking",
+            kind,
             entry["quote_id"],
             resolved,
             deal.deal_id,
@@ -2339,6 +2365,7 @@ class MultiSellerOrchestrator:
                             mode="json", exclude_none=True
                         ),
                         "reserved_spend": reserved,
+                        **({"reserved_currency": nq.currency} if nq.currency else {}),
                         "error": str(unknown),
                     }
                 )
@@ -2368,6 +2395,7 @@ class MultiSellerOrchestrator:
                     "seller_id": nq.seller_id,
                     "seller_url": seller_url,
                     "reserved_spend": reserved,
+                    **({"reserved_currency": nq.currency} if nq.currency else {}),
                     "message": pending.message,
                     # The seller's approval covers the terms it was asked
                     # for, audience plan included (original or degraded):

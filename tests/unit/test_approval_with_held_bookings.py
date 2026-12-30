@@ -382,3 +382,25 @@ class TestConfirmingAnUnconfirmedBooking:
         assert held["seller_url"] == SELLER
         assert _quoted(orch) == ["p2"]  # p1 neither re-quoted nor failed
         assert result["failed"] == []
+
+    @pytest.mark.parametrize(("recorded", "expected"), [("EUR", "EUR"), (None, None)])
+    def test_flow_keeps_the_reserved_currency_when_held(self, recorded, expected):
+        """The held entry's reservation stays in the quote's currency (#192)."""
+        flow, orch = _flow({"p1": "book"})
+        entry = {"product_id": "p1", **self.ENTRY, "reserved_spend": 600.0}
+        if recorded:
+            entry["reserved_currency"] = recorded
+        flow.state.unconfirmed_bookings["p1"] = entry
+        orch.confirm_unconfirmed_booking.return_value = {
+            "quote_id": "q-1",
+            "status": "held",
+            "approval_id": "apr-1",
+            "message": "held",
+            "booking_request": {"quote_id": "q-1"},
+        }
+
+        flow.approve_all()
+
+        [held] = flow.state.seller_pending_approvals
+        assert held["reserved_spend"] == 600.0
+        assert held.get("reserved_currency") == expected
