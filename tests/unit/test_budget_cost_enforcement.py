@@ -921,6 +921,73 @@ class TestChatShowsUnconfirmedBookings:
         assert "Remaining budget: $500.00" in text
 
 
+class TestChatShowsTheReservedCurrency:
+    """A reservation in another currency is shown with its code, not as dollars (#192)."""
+
+    @staticmethod
+    def _text(pending=(), unconfirmed=()):
+        from types import SimpleNamespace
+
+        from ad_buyer.interfaces.chat.main import _format_orchestration_result
+
+        selection = SimpleNamespace(
+            booked_deals=[],
+            failed_bookings=[],
+            pending_approvals=list(pending),
+            unconfirmed_bookings=list(unconfirmed),
+            total_spend=0.0,
+            remaining_budget=0.0,
+        )
+        return _format_orchestration_result(
+            SimpleNamespace(selection=selection, discovered_sellers=[], ranked_quotes=[])
+        )
+
+    def test_held_booking_in_yen(self):
+        text = self._text(
+            pending=[
+                {
+                    "quote_id": "A",
+                    "seller_id": "s",
+                    "approval_id": "apr-A",
+                    "reserved_spend": 1_000.0,
+                    "reserved_currency": "JPY",
+                }
+            ]
+        )
+        assert "reserves 1,000.00 JPY of the budget" in text
+        assert "$1,000.00" not in text
+
+    def test_unconfirmed_booking_in_euros(self):
+        text = self._text(
+            unconfirmed=[
+                {
+                    "quote_id": "B",
+                    "seller_id": "s",
+                    "reserved_spend": 2_500.0,
+                    "reserved_currency": " eur",
+                }
+            ]
+        )
+        assert "reserves 2,500.00 EUR of the budget" in text
+        assert "$2,500.00" not in text
+
+    def test_usd_and_older_entries_stay_in_dollars(self):
+        text = self._text(
+            pending=[
+                {
+                    "quote_id": "A",
+                    "seller_id": "s",
+                    "approval_id": "apr-A",
+                    "reserved_spend": 600.0,
+                    "reserved_currency": "USD",
+                }
+            ],
+            unconfirmed=[{"quote_id": "B", "seller_id": "s", "reserved_spend": 700.0}],
+        )
+        assert "reserves $600.00 of the budget" in text
+        assert "reserves $700.00 of the budget" in text
+
+
 # ---------------------------------------------------------------------------
 # A CPM that can't be checked is refused; the tolerance is half a cent
 # ---------------------------------------------------------------------------
