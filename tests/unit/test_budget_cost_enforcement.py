@@ -11,7 +11,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ad_buyer.booking.quote_normalizer import NormalizedQuote, QuoteNormalizer
+from ad_buyer.clients.deals_client import DealBookingOutcomeUnknown, DealBookingPendingApproval
 from ad_buyer.models.deals import (
+    DealBookingRequest,
     DealResponse,
     PricingInfo,
     ProductInfo,
@@ -588,6 +590,173 @@ class TestApprovedHoldCost:
         assert "costing 4000.00, above the 3400.00 reserved" in caplog.text
 
 
+class TestConfirmedBookingCost:
+    """A booking whose answer was lost warns like a held one (issue #187)."""
+
+    @staticmethod
+    async def _lose_then_confirm(orchestrator, confirmed):
+        """Book A (3,400 reserved) with no answer, then confirm it as ``confirmed``."""
+        book = orchestrator._deals_client_factory(_url("A")).book_deal
+        book.side_effect = DealBookingOutcomeUnknown(
+            "timed out",
+            status_code=0,
+            error_code="timeout",
+            quote_id="A",
+            idempotency_key="key-A",
+            booking_request=DealBookingRequest(quote_id="A"),
+        )
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=[_quote("A", 6.8, 500_000)],
+            budget=5_000.0,
+            count=1,
+            quote_seller_map={"A": _url("A")},
+        )
+        (entry,) = selection.unconfirmed_bookings
+        book.side_effect = None
+        book.return_value = confirmed
+        return await orchestrator.confirm_unconfirmed_booking(entry)
+
+    @pytest.mark.asyncio
+    async def test_confirmed_above_the_reserved_cost_is_logged(self, orchestrator, clients, caplog):
+        outcome = await self._lose_then_confirm(orchestrator, _deal("A", 8.0, 500_000))
+
+        assert outcome["status"] == "booked"  # booked, not undone
+        assert "Unconfirmed booking of quote A was confirmed as deal" in caplog.text
+        assert "costing 4000.00, above the 3400.00 reserved" in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("cpm", "impressions"), [(6.8, 500_000), (5.0, 500_000), (8.0, None)])
+    async def test_no_warning_without_a_known_overspend(
+        self, orchestrator, clients, caplog, cpm, impressions
+    ):
+        outcome = await self._lose_then_confirm(orchestrator, _deal("A", cpm, impressions))
+
+        assert outcome["status"] == "booked"
+        assert "above the" not in caplog.text
+
+
+class TestReservedCurrency:
+    """A late confirmation in another currency is never compared with the
+    reservation as if the amounts were in the same currency."""
+
+    @staticmethod
+    def _deal_in(currency: str, cpm: float, impressions: int | None) -> DealResponse:
+        deal = _deal("A", cpm, impressions)
+        deal.pricing.currency = currency
+        return deal
+
+    @staticmethod
+    async def _hold(orchestrator, exc, currency="USD"):
+        """Book A (600.00 reserved, in ``currency``) and get ``exc`` back."""
+        book = orchestrator._deals_client_factory(_url("A")).book_deal
+        book.side_effect = exc
+        quote = _quote("A", 6.0, 100_000)
+        quote.currency = currency
+        selection = await orchestrator.select_and_book(
+            ranked_quotes=[quote],
+            budget=5_000.0,
+            count=1,
+            quote_seller_map={"A": _url("A")},
+        )
+        book.side_effect = None
+        return book, selection
+
+    @staticmethod
+    def _unknown():
+        return DealBookingOutcomeUnknown(
+            "timed out",
+            status_code=0,
+            error_code="timeout",
+            quote_id="A",
+            idempotency_key="key-A",
+            booking_request=DealBookingRequest(quote_id="A"),
+        )
+
+    @staticmethod
+    def _held():
+        return DealBookingPendingApproval(
+            quote_id="A", approval_id="apr-A", message="held for review", body={}
+        )
+
+    @pytest.mark.asyncio
+    async def test_held_and_unconfirmed_entries_keep_the_quote_currency(
+        self, orchestrator, clients
+    ):
+        _, unconfirmed = await self._hold(orchestrator, self._unknown(), currency="EUR")
+        assert unconfirmed.unconfirmed_bookings[0]["reserved_currency"] == "EUR"
+
+        clients.clear()
+        _, held = await self._hold(orchestrator, self._held(), currency="EUR")
+        assert held.pending_approvals[0]["reserved_currency"] == "EUR"
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_booking_confirmed_in_another_currency(
+        self, orchestrator, clients, caplog
+    ):
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        book, selection = await self._hold(orchestrator, self._unknown())
+        (entry,) = selection.unconfirmed_bookings
+        book.return_value = self._deal_in("JPY", 10.0, 100_000)  # 1,000.00 JPY
+
+        outcome = await orchestrator.confirm_unconfirmed_booking(entry)
+
+        assert outcome["status"] == "booked"  # the deal is still recorded
+        assert "above the" not in caplog.text
+        assert "confirmed as deal DEAL-A in JPY" in caplog.text
+        assert "reserved 600.00 USD" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_held_booking_approved_in_another_currency(self, orchestrator, clients, caplog):
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        book, selection = await self._hold(orchestrator, self._held())
+        (entry,) = selection.pending_approvals
+        book.return_value = self._deal_in("JPY", 10.0, 100_000)
+
+        outcome = await orchestrator.resubmit_pending_booking(entry)
+
+        assert outcome["status"] == "booked"
+        assert "above the" not in caplog.text
+        assert "approved as deal DEAL-A in JPY" in caplog.text
+        assert "reserved 600.00 USD" in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("currency", ["USD", "usd", " USD "])
+    async def test_same_currency_still_compares_amounts(
+        self, orchestrator, clients, caplog, currency
+    ):
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        book, selection = await self._hold(orchestrator, self._unknown())
+        (entry,) = selection.unconfirmed_bookings
+        book.return_value = self._deal_in(currency, 10.0, 100_000)  # 1,000.00 USD
+
+        outcome = await orchestrator.confirm_unconfirmed_booking(entry)
+
+        assert outcome["status"] == "booked"
+        assert "costing 1000.00, above the 600.00 reserved" in caplog.text
+        assert " in JPY" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_entry_without_a_recorded_currency_compares_amounts(
+        self, orchestrator, clients, caplog
+    ):
+        """Entries saved before the currency was recorded keep today's check."""
+        caplog.set_level("WARNING", logger="ad_buyer.orchestration.multi_seller")
+        orchestrator._deals_client_factory(_url("A")).book_deal.return_value = self._deal_in(
+            "USD", 8.0, 500_000
+        )
+        outcome = await orchestrator.resubmit_pending_booking(
+            {
+                "quote_id": "A",
+                "approval_id": "apr-A",
+                "seller_url": _url("A"),
+                "reserved_spend": 3_400.0,
+            }
+        )
+
+        assert outcome["status"] == "booked"
+        assert "costing 4000.00, above the 3400.00 reserved" in caplog.text
+
+
 class TestHeldBookingOverHttp:
     """The same budget scenario through the real DealsClient, against a fake
     approval-gated seller (HTTP 202 for A, 201 for B)."""
@@ -750,6 +919,73 @@ class TestChatShowsUnconfirmedBookings:
         assert "quote A" in text
         assert "reserves $4,500.00 of the budget" in text
         assert "Remaining budget: $500.00" in text
+
+
+class TestChatShowsTheReservedCurrency:
+    """A reservation in another currency is shown with its code, not as dollars (#192)."""
+
+    @staticmethod
+    def _text(pending=(), unconfirmed=()):
+        from types import SimpleNamespace
+
+        from ad_buyer.interfaces.chat.main import _format_orchestration_result
+
+        selection = SimpleNamespace(
+            booked_deals=[],
+            failed_bookings=[],
+            pending_approvals=list(pending),
+            unconfirmed_bookings=list(unconfirmed),
+            total_spend=0.0,
+            remaining_budget=0.0,
+        )
+        return _format_orchestration_result(
+            SimpleNamespace(selection=selection, discovered_sellers=[], ranked_quotes=[])
+        )
+
+    def test_held_booking_in_yen(self):
+        text = self._text(
+            pending=[
+                {
+                    "quote_id": "A",
+                    "seller_id": "s",
+                    "approval_id": "apr-A",
+                    "reserved_spend": 1_000.0,
+                    "reserved_currency": "JPY",
+                }
+            ]
+        )
+        assert "reserves 1,000.00 JPY of the budget" in text
+        assert "$1,000.00" not in text
+
+    def test_unconfirmed_booking_in_euros(self):
+        text = self._text(
+            unconfirmed=[
+                {
+                    "quote_id": "B",
+                    "seller_id": "s",
+                    "reserved_spend": 2_500.0,
+                    "reserved_currency": " eur",
+                }
+            ]
+        )
+        assert "reserves 2,500.00 EUR of the budget" in text
+        assert "$2,500.00" not in text
+
+    def test_usd_and_older_entries_stay_in_dollars(self):
+        text = self._text(
+            pending=[
+                {
+                    "quote_id": "A",
+                    "seller_id": "s",
+                    "approval_id": "apr-A",
+                    "reserved_spend": 600.0,
+                    "reserved_currency": "USD",
+                }
+            ],
+            unconfirmed=[{"quote_id": "B", "seller_id": "s", "reserved_spend": 700.0}],
+        )
+        assert "reserves $600.00 of the budget" in text
+        assert "reserves $700.00 of the budget" in text
 
 
 # ---------------------------------------------------------------------------

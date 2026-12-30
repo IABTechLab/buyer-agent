@@ -79,6 +79,8 @@ class NormalizedQuote:
             "seller_quoted", "negotiated", or "unavailable".
         impressions: Impression volume the quote is for (from the
             quote's terms), used to cost the deal. None when unknown.
+        currency: ISO 4217 currency of ``raw_cpm`` (the quote's
+            ``pricing.currency``), or None when not known.
     """
 
     seller_id: str
@@ -92,6 +94,7 @@ class NormalizedQuote:
     fill_rate_estimate: float | None = None
     pricing_source: str = "seller_quoted"
     impressions: int | None = None
+    currency: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +207,7 @@ class QuoteNormalizer:
                 fill_rate_estimate=fill_rate,
                 pricing_source="unavailable",
                 impressions=_quote_impressions(quote),
+                currency=quote.pricing.currency,
             )
 
         # Step 1: Deal-type adjustment
@@ -236,6 +240,7 @@ class QuoteNormalizer:
             fill_rate_estimate=fill_rate,
             pricing_source="seller_quoted",
             impressions=_quote_impressions(quote),
+            currency=quote.pricing.currency,
         )
 
     def compare_quotes(

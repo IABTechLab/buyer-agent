@@ -1331,6 +1331,11 @@ class DealBookingFlow(Flow[BookingState]):
                         "registry_seller_id": entry.get("registry_seller_id"),
                         "seller_url": entry.get("seller_url"),
                         "reserved_spend": entry.get("reserved_spend", 0.0),
+                        **(
+                            {"reserved_currency": entry["reserved_currency"]}
+                            if entry.get("reserved_currency")
+                            else {}
+                        ),
                         "message": outcome.get("message", ""),
                         "booking_request": outcome.get("booking_request")
                         or entry.get("booking_request"),

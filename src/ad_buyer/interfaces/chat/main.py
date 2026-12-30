@@ -115,6 +115,20 @@ class _ConfiguredSellersRegistry:
         ]
 
 
+def _reserved_amount(entry: dict) -> str:
+    """What a held or unconfirmed booking reserves, in its own currency.
+
+    Dollars when the entry is in USD or predates ``reserved_currency``;
+    otherwise the amount with its ISO 4217 code, so a JPY hold doesn't
+    read as dollars.
+    """
+    reserved = entry.get("reserved_spend") or 0.0
+    currency = (entry.get("reserved_currency") or "USD").strip().upper()
+    if currency == "USD":
+        return f"${reserved:,.2f}"
+    return f"{reserved:,.2f} {currency}"
+
+
 def _format_orchestration_result(result: Any) -> str:
     """Render an OrchestrationResult conversationally."""
     lines: list[str] = []
@@ -151,10 +165,10 @@ def _format_orchestration_result(result: Any) -> str:
     if pending:
         lines.append(f"Pending seller approval ({len(pending)}):")
         for entry in pending:
-            reserved = entry.get("reserved_spend") or 0.0
             lines.append(
                 f"  - quote {entry.get('quote_id')} | seller {entry.get('seller_id')} | "
-                f"approval {entry.get('approval_id') or 'n/a'} | reserves ${reserved:,.2f} "
+                f"approval {entry.get('approval_id') or 'n/a'} | "
+                f"reserves {_reserved_amount(entry)} "
                 "of the budget: the seller's operator must approve before a Deal ID is issued"
             )
 
@@ -163,10 +177,9 @@ def _format_orchestration_result(result: Any) -> str:
     if unconfirmed:
         lines.append(f"Unconfirmed bookings ({len(unconfirmed)}):")
         for entry in unconfirmed:
-            reserved = entry.get("reserved_spend") or 0.0
             lines.append(
                 f"  - quote {entry.get('quote_id')} | seller {entry.get('seller_id')} | "
-                f"reserves ${reserved:,.2f} of the budget: the seller didn't answer, so it "
+                f"reserves {_reserved_amount(entry)} of the budget: the seller didn't answer, so it "
                 "may have booked this deal; confirm with the seller before booking again"
             )
 

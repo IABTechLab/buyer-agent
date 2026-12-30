@@ -171,6 +171,14 @@ class TestNormalizedQuoteModel:
 class TestNormalizeSingleQuote:
     """Test normalize_quote() for individual quotes."""
 
+    @pytest.mark.parametrize("final_cpm", [12.0, None])
+    def test_keeps_the_quote_currency(self, normalizer: QuoteNormalizer, final_cpm):
+        """The booking reserves the quote's cost in the quote's currency (#192)."""
+        quote = _make_quote(final_cpm=final_cpm)
+        quote.pricing.currency = "JPY"
+
+        assert normalizer.normalize_quote(quote, deal_type="PD").currency == "JPY"
+
     def test_preferred_deal_no_fees(self, normalizer: QuoteNormalizer):
         """PD quote with no supply-path data returns raw CPM as effective."""
         quote = _make_quote(deal_type="PD", final_cpm=12.0)
