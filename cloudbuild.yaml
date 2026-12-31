@@ -11,7 +11,10 @@
 #        - roles/run.admin
 #        - roles/iam.serviceAccountUser (on the Cloud Run SA)
 #   3. Override the _* substitution variables in the Cloud Build Trigger.
-#        They are passed through to Cloud Run via --set-env-vars at deploy time.
+#        They are passed through to Cloud Run via --env-vars-file at deploy time.
+#   4. Secrets are NOT passed through the build: Cloud Run reads them from Secret Manager
+#        in tl-openx-qa at runtime (--set-secrets, see the deploy step). The Cloud Run service
+#        account needs roles/secretmanager.secretAccessor on each of those secrets.
 #
 # Environment-specific configuration:
 #   - Staging: Use _MIN_INSTANCES=0 to scale to zero and save costs
@@ -25,7 +28,7 @@ substitutions:
   _IMAGE_TAG: "${COMMIT_SHA}"                       # Tag image with the triggering commit SHA
 
   # --- Required: LLM Configuration ---
-  _ANTHROPIC_API_KEY: ""                            # Required — Anthropic API key for CrewAI agents
+  # ANTHROPIC_API_KEY comes from Secret Manager at runtime (see --set-secrets in the deploy step).
 
   # --- API Authentication ---
   _API_KEY: ""                                      # Optional — Inbound API key for authenticating requests
@@ -72,7 +75,7 @@ substitutions:
   _EMBEDDING_MODE: "hybrid"                         # Embedding mode: mock | local | advertiser | hybrid
 
   # --- Meta Ads API Configuration ---
-  _META_ACCESS_TOKEN: ""                            # Meta system user access token (Business Manager → System Users)
+  # META_ACCESS_TOKEN comes from Secret Manager at runtime (see --set-secrets in the deploy step).
   _META_AD_ACCOUNT_ID: ""                           # Meta ad account ID (format: act_XXXXXXXXX)
   _META_PAGE_ID: ""                                 # Facebook Page ID (required for ad creative creation)
   _META_API_VERSION: "v21.0"                        # Meta Graph API version
@@ -106,8 +109,8 @@ steps:
   # ---------- Generate env vars file ----------
   # Writes substitution variables to a file to avoid gcloud escaping issues
   # with special characters (e.g. URLs)
+  # Secrets are not written here: Cloud Run reads them from Secret Manager (--set-secrets below).
   - name: "gcr.io/cloud-builders/docker"
-    secretEnv: ['ANTHROPIC_API_KEY', 'META_ACCESS_TOKEN']
     id: "generate-env-file"
     waitFor:
       - "push"
@@ -117,14 +120,14 @@ steps:
       # Cloud Build resolves ${_*} before bash runs.
       # Single-quoted printf format prevents bash from expanding any $ in the resolved values.
       - |
-        printf 'ANTHROPIC_API_KEY: "%s"\nAPI_KEY: "%s"\nIAB_SERVER_URL: "%s"\nSELLER_ENDPOINTS: "%s"\nOPENDIRECT_BASE_URL: "%s"\nOPENDIRECT_API_KEY: "%s"\nOPENDIRECT_TOKEN: "%s"\nDATABASE_URL: "%s"\nREDIS_URL: "%s"\nDEFAULT_LLM_MODEL: "%s"\nMANAGER_LLM_MODEL: "%s"\nLLM_TEMPERATURE: "%s"\nLLM_MAX_TOKENS: "%s"\nCREW_MEMORY_ENABLED: "%s"\nCREW_VERBOSE: "%s"\nCREW_MAX_ITERATIONS: "%s"\nCORS_ALLOWED_ORIGINS: "%s"\nENVIRONMENT: "%s"\nLOG_LEVEL: "%s"\nEMBEDDING_MODE: "%s"\nMETA_ACCESS_TOKEN: "%s"\nMETA_AD_ACCOUNT_ID: "%s"\nMETA_PAGE_ID: "%s"\nMETA_API_VERSION: "%s"\n' \
-          "$$ANTHROPIC_API_KEY" '${_API_KEY}' '${_IAB_SERVER_URL}' '${_SELLER_ENDPOINTS}' \
+        printf 'API_KEY: "%s"\nIAB_SERVER_URL: "%s"\nSELLER_ENDPOINTS: "%s"\nOPENDIRECT_BASE_URL: "%s"\nOPENDIRECT_API_KEY: "%s"\nOPENDIRECT_TOKEN: "%s"\nDATABASE_URL: "%s"\nREDIS_URL: "%s"\nDEFAULT_LLM_MODEL: "%s"\nMANAGER_LLM_MODEL: "%s"\nLLM_TEMPERATURE: "%s"\nLLM_MAX_TOKENS: "%s"\nCREW_MEMORY_ENABLED: "%s"\nCREW_VERBOSE: "%s"\nCREW_MAX_ITERATIONS: "%s"\nCORS_ALLOWED_ORIGINS: "%s"\nENVIRONMENT: "%s"\nLOG_LEVEL: "%s"\nEMBEDDING_MODE: "%s"\nMETA_AD_ACCOUNT_ID: "%s"\nMETA_PAGE_ID: "%s"\nMETA_API_VERSION: "%s"\n' \
+          '${_API_KEY}' '${_IAB_SERVER_URL}' '${_SELLER_ENDPOINTS}' \
           '${_OPENDIRECT_BASE_URL}' '${_OPENDIRECT_API_KEY}' '${_OPENDIRECT_TOKEN}' \
           '${_DATABASE_URL}' '${_REDIS_URL}' \
           '${_DEFAULT_LLM_MODEL}' '${_MANAGER_LLM_MODEL}' '${_LLM_TEMPERATURE}' '${_LLM_MAX_TOKENS}' \
           '${_CREW_MEMORY_ENABLED}' '${_CREW_VERBOSE}' '${_CREW_MAX_ITERATIONS}' \
           '${_CORS_ALLOWED_ORIGINS}' '${_ENVIRONMENT}' '${_LOG_LEVEL}' \
-          '${_EMBEDDING_MODE}' "$$META_ACCESS_TOKEN" '${_META_AD_ACCOUNT_ID}' '${_META_PAGE_ID}' '${_META_API_VERSION}' > /workspace/.env.deploy
+          '${_EMBEDDING_MODE}' '${_META_AD_ACCOUNT_ID}' '${_META_PAGE_ID}' '${_META_API_VERSION}' > /workspace/.env.deploy
 
   # ---------- Deploy to Cloud Run ----------
   - name: "gcr.io/cloud-builders/gcloud"
@@ -148,18 +151,12 @@ steps:
       - "--cpu-boost"
       - "--no-cpu-throttling"
       - "--env-vars-file=/workspace/.env.deploy"
+      # Read at runtime from Secret Manager in tl-openx-qa; shown in Cloud Run as a reference, never as a value.
+      - "--set-secrets=ANTHROPIC_API_KEY=qa-agents-anthropic-api-key:latest,META_ACCESS_TOKEN=qa-buyer-agent-meta-access-token:latest"
 
 images:
   - "${_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/${_SERVICE_NAME}:${_IMAGE_TAG}"
 
 options:
-  # The trigger still holds the old plain values until they are removed; don't fail on them.
+  # Lets triggers carry substitutions this file no longer declares.
   substitution_option: 'ALLOW_LOOSE'
-
-# Keys come from Secret Manager in tl-openx-qa, not from the trigger.
-availableSecrets:
-  secretManager:
-    - versionName: projects/tl-openx-qa/secrets/qa-agents-anthropic-api-key/versions/latest
-      env: 'ANTHROPIC_API_KEY'
-    - versionName: projects/tl-openx-qa/secrets/qa-buyer-agent-meta-access-token/versions/latest
-      env: 'META_ACCESS_TOKEN'
